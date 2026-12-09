@@ -1,5 +1,5 @@
 app:
-  name: toss-prod
+  name: toss
 trading:
   mode: live
   buy_enabled: true
