@@ -32,7 +32,7 @@ enum Commands {
         location: Location,
         #[arg(long)]
         verbose: bool,
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, ignore_case = true)]
         log_level: Option<crate::logging::LogLevel>,
     },
     /// Send a manual operation to the service in this working directory.
@@ -72,7 +72,11 @@ pub fn main_with_name(
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("{name}: {e}");
+            if log::max_level() == log::LevelFilter::Off {
+                eprintln!("{name}: {e}");
+            } else {
+                crate::logging::critical(format_args!("{name} 실행 실패 · {e}"));
+            }
             std::process::ExitCode::FAILURE
         }
     }
@@ -97,8 +101,13 @@ async fn run(
             } else {
                 log_level.unwrap_or(config.log_level)
             };
-            level.install_for(name);
-            log::debug!("validated configuration for {}", config.name);
+            config.logging.install(name, &config.name, level)?;
+            log::debug!("서비스 설정 검증 완료 · {}", config.name);
+            crate::logging::critical(format_args!(
+                "서비스 기동 시작 · {} · 버전={}",
+                config.name,
+                crate::application::service::STARTUP_VERSION
+            ));
             start(config).await
         }
         Commands::Ctl {
@@ -107,10 +116,15 @@ async fn run(
             reason,
         } => {
             let schema = Config::control_schema(&location.config)?;
-            println!(
-                "{}",
-                control::request_with_reason(&schema, &command, reason).await?
-            );
+            let text = control::request_with_reason(&schema, &command, reason).await?;
+            println!("{text}");
+            if matches!(
+                *command,
+                control::ControlCommand::Buy { .. } | control::ControlCommand::Sell
+            ) {
+                let reply: crate::application::PortfolioReply = serde_json::from_str(&text)?;
+                anyhow::ensure!(reply.succeeded(), "주문 처리 결과를 확인하세요");
+            }
             Ok(())
         }
     }

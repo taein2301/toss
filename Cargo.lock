@@ -2086,6 +2086,7 @@ dependencies = [
  "chrono-tz",
  "clap",
  "hex",
+ "httparse",
  "libc",
  "log",
  "percent-encoding",

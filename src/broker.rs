@@ -9,6 +9,7 @@ use trading_runtime::{
     application::{
         Broker, FatalBrokerError, Identity, SubmitOutcome,
         reconcile::{AccountSnapshot, OpenOrder},
+        reports::{AccountValuation, StartupAssets, startup_component},
     },
     config::Config,
     domain::{
@@ -17,6 +18,38 @@ use trading_runtime::{
 };
 
 const BASE: &str = "https://openapi.tossinvest.com";
+
+const STOCK_LIST: ApiOperation =
+    ApiOperation::new("토스 GET", "stocks/all", "시장별 종목 목록 조회");
+const OPEN_ORDERS: ApiOperation = ApiOperation::new("토스 GET", "orders", "주문 목록 조회");
+const CONDITIONAL_ORDERS: ApiOperation =
+    ApiOperation::new("토스 GET", "conditional-orders", "조건 주문 조회");
+const HOLDINGS: ApiOperation = ApiOperation::new("토스 GET", "holdings", "보유 종목·잔고 조회");
+const STOCKS: ApiOperation = ApiOperation::new("토스 GET", "stocks", "종목 정보 조회");
+const CALENDAR: ApiOperation =
+    ApiOperation::new("토스 GET", "market-calendar/KR", "국내 증시 거래일 조회");
+const PRICE_LIMITS: ApiOperation = ApiOperation::new("토스 GET", "price-limits", "가격 제한 조회");
+const BUYING_POWER: ApiOperation =
+    ApiOperation::new("토스 GET", "buying-power", "매수 가능 금액 조회");
+const COMMISSIONS: ApiOperation = ApiOperation::new("토스 GET", "commissions", "수수료 조회");
+const SELLABLE: ApiOperation =
+    ApiOperation::new("토스 GET", "sellable-quantity", "매도 가능 수량 조회");
+const PRICES: ApiOperation = ApiOperation::new("토스 GET", "prices", "현재가 조회");
+const ORDERBOOK: ApiOperation = ApiOperation::new("토스 GET", "orderbook", "호가 조회");
+const ORDER_DETAIL: ApiOperation =
+    ApiOperation::new("토스 GET", "orders/{id}", "개별 주문 체결 상태 조회");
+const ACCOUNTS: ApiOperation =
+    ApiOperation::new("토스 GET", "/api/v1/accounts", "증권 계좌 목록 조회");
+const TOKEN: ApiOperation = ApiOperation::new("토스 POST", "/oauth2/token", "접근 토큰 발급");
+const PLACE_ORDER: ApiOperation = ApiOperation::new("토스 POST", "orders", "주문 접수");
+const CANCEL_ORDER: ApiOperation =
+    ApiOperation::new("토스 POST", "orders/{id}/cancel", "주문 취소");
+
+fn domestic_stock_value(holdings: &Value) -> Result<BigDecimal> {
+    let equity = decimal(&holdings["marketValue"]["amount"], "krw")?;
+    ensure!(equity >= 0, "invalid Toss domestic stock valuation");
+    Ok(equity)
+}
 
 #[derive(Deserialize)]
 struct Credentials {
@@ -29,7 +62,7 @@ pub struct Toss {
     http: Http,
     stock_list_http: Http,
     credentials: Credentials,
-    account: String,
+    account: AccountPin,
     seq: OnceLock<i64>,
     token: TokenCache,
     names: DailyStockNames,
@@ -41,7 +74,7 @@ pub async fn connect(cfg: &Config) -> Result<Toss> {
         stock_list_http: Http::new(Duration::from_secs(1))?,
         credentials: serde_json::from_str(&cfg.credentials)
             .map_err(|_| anyhow::anyhow!("invalid Toss credentials JSON"))?,
-        account: cfg.broker.account_key.clone(),
+        account: AccountPin::load(cfg).await?,
         seq: OnceLock::new(),
         token: TokenCache::default(),
         names: DailyStockNames::default(),
@@ -52,7 +85,7 @@ impl Toss {
     async fn stock_names(&self) -> Result<SymbolNames> {
         let mut names = SymbolNames::default();
         for market in ["KOSPI", "KOSDAQ", "KR_ETC"] {
-            let list = self.get("stocks/all", &[("market", market)]).await?;
+            let list = self.get(STOCK_LIST, &[("market", market)]).await?;
             for stock in list.as_array().context("missing Toss stock list")? {
                 let symbol = string(stock, "symbol")?;
                 if domestic(symbol).is_ok() {
@@ -74,6 +107,7 @@ impl Toss {
                 let token = success(
                     self.http
                         .send(
+                            TOKEN,
                             self.http
                                 .client
                                 .post(format!("{}/oauth2/token", self.base))
@@ -90,6 +124,7 @@ impl Toss {
                 let accounts = success(
                     self.http
                         .send(
+                            ACCOUNTS,
                             self.http
                                 .client
                                 .get(format!("{}/api/v1/accounts", self.base))
@@ -98,16 +133,15 @@ impl Toss {
                         .await?,
                 )
                 .await?;
-                let seq = rows(&accounts, "result")?
-                    .iter()
-                    .filter(|a| a["accountType"] == "BROKERAGE")
-                    .find(|a| {
-                        a["accountNo"]
-                            .as_str()
-                            .is_some_and(|n| account_key(n) == self.account)
-                    })
-                    .and_then(|a| a["accountSeq"].as_i64())
-                    .ok_or(FatalBrokerError::AccountMismatch)?;
+                let mut matches = rows(&accounts, "result")?.iter()
+                    .filter(|account| account["accountType"] == "BROKERAGE")
+                    .filter(|account| self.account.selected().is_none_or(|key|
+                        account["accountNo"].as_str().is_some_and(|n| account_key(n) == key)));
+                let account = matches.next().ok_or(FatalBrokerError::AccountMismatch)?;
+                ensure!(matches.next().is_none(), "multiple Toss brokerage accounts: set broker.account_key to the SHA-256 of the chosen accountNo");
+                let number = string(account, "accountNo")?;
+                let seq = account["accountSeq"].as_i64().context("missing Toss account sequence")?;
+                self.account.verify(number)?;
                 ensure!(
                     *self.seq.get_or_init(|| seq) == seq,
                     FatalBrokerError::AccountMismatch
@@ -120,9 +154,18 @@ impl Toss {
             .await
     }
 
-    async fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
+    async fn get(&self, operation: ApiOperation, query: &[(&str, &str)]) -> Result<Value> {
+        self.get_path(operation, operation.id, query).await
+    }
+
+    async fn get_path(
+        &self,
+        operation: ApiOperation,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<Value> {
         let bearer = self.bearer().await?;
-        let http = if path == "stocks/all" {
+        let http = if path == STOCK_LIST.id {
             &self.stock_list_http
         } else {
             &self.http
@@ -136,8 +179,11 @@ impl Toss {
                 *self.seq.get().context("account not authenticated")?,
             )
             .query(query);
-        let mut v = success(http.send(req).await?).await?;
-        ensure!(!v["result"].is_null(), "missing Toss result");
+        let mut v = success(http.send(operation, req).await?).await?;
+        ensure!(
+            !v["result"].is_null(),
+            "{operation} · 응답에서 result 필드를 찾을 수 없음"
+        );
         Ok(v["result"].take())
     }
 }
@@ -153,7 +199,12 @@ fn order_id(id: &str) -> Result<()> {
 }
 
 impl Toss {
-    async fn post(&self, path: &str, body: &Value) -> Result<Result<Value, String>> {
+    async fn post(
+        &self,
+        operation: ApiOperation,
+        path: &str,
+        body: &Value,
+    ) -> Result<Result<Value, String>> {
         let bearer = self.bearer().await?;
         let req = self
             .http
@@ -165,10 +216,12 @@ impl Toss {
                 *self.seq.get().context("account not authenticated")?,
             )
             .json(body);
-        let response = self.http.send(req).await?;
-        if matches!(response.status().as_u16(), 400 | 409 | 422) {
-            let error: Value = response.json().await?;
-            let code = string(&error["error"], "code")?;
+        let response = self.http.send(operation, req).await?;
+        if matches!(response.raw.status().as_u16(), 400 | 409 | 422) {
+            let (body, error) = read_broker_error(response).await;
+            let Some(code) = body["error"]["code"].as_str() else {
+                return Err(error);
+            };
             ensure!(
                 matches!(
                     code,
@@ -187,7 +240,7 @@ impl Toss {
                         | "price-out-of-range"
                         | "stock-restricted"
                 ),
-                "Toss order outcome is uncertain"
+                error.context("Toss order outcome is uncertain")
             );
             return Ok(Err(code.into()));
         }
@@ -196,6 +249,14 @@ impl Toss {
     }
 }
 impl Broker for Toss {
+    fn symbol_name(&self, symbol: &str) -> Option<String> {
+        self.names.display_name(symbol)
+    }
+
+    async fn refresh_symbol_names(&self) -> Result<()> {
+        self.names.refresh(|| self.stock_names()).await
+    }
+
     async fn resolve_symbol(&self, input: &str) -> Result<String> {
         if domestic(input).is_ok() {
             return Ok(input.into());
@@ -207,14 +268,12 @@ impl Broker for Toss {
         Some(Kind::Market)
     }
     async fn inventory(&self) -> Result<std::collections::BTreeMap<String, BigDecimal>> {
-        let orders = self.get("orders", &[("status", "OPEN")]).await?;
+        let orders = self.get(OPEN_ORDERS, &[("status", "OPEN")]).await?;
         ensure!(
             orders["hasNext"] == false && rows(&orders, "orders")?.is_empty(),
             "토스 계좌에 미체결 주문이 있습니다"
         );
-        let conditional = self
-            .get("conditional-orders", &[("status", "OPEN")])
-            .await?;
+        let conditional = self.get(CONDITIONAL_ORDERS, &[("status", "OPEN")]).await?;
         ensure!(
             conditional["hasNext"] == false && rows(&conditional, "conditionalOrders")?.is_empty(),
             "토스 계좌에 조건주문이 있습니다"
@@ -223,7 +282,7 @@ impl Broker for Toss {
     }
 
     async fn held_positions(&self) -> Result<std::collections::BTreeMap<String, BigDecimal>> {
-        let assets = self.get("holdings", &[]).await?;
+        let assets = self.get(HOLDINGS, &[]).await?;
         let mut held = std::collections::BTreeMap::new();
         for row in rows(&assets, "items")? {
             let qty = decimal(row, "quantity")?;
@@ -244,7 +303,7 @@ impl Broker for Toss {
         stock_market(i)?;
         ensure!(original.is_none(), "market orders cannot be amended");
         if i.side == Side::Buy {
-            let stocks = self.get("stocks", &[("symbols", &i.symbol)]).await?;
+            let stocks = self.get(STOCKS, &[("symbols", &i.symbol)]).await?;
             let [stock] = stocks
                 .as_array()
                 .context("missing Toss stock information")?
@@ -263,7 +322,7 @@ impl Broker for Toss {
                 "거래 가능한 국내주식으로 확인되지 않았습니다"
             );
         }
-        let day = self.get("market-calendar/KR", &[]).await?;
+        let day = self.get(CALENDAR, &[]).await?;
         let session = &day["today"]["integrated"]["regularMarket"];
         let now = Utc::now();
         ensure!(
@@ -273,15 +332,11 @@ impl Broker for Toss {
         );
         let params = [("symbol", i.symbol.as_str())];
         let (qty, cash) = if i.side == Side::Buy {
-            let limits = self.get("price-limits", &params).await?;
-            let funds = self.get("buying-power", &[("currency", "KRW")]).await?;
-            ensure!(
-                limits["currency"] == "KRW" && funds["currency"] == "KRW",
-                "unexpected currency"
-            );
+            let limits = self.get(PRICE_LIMITS, &params).await?;
+            let cash = self.krw_cash_buying_power().await?;
+            ensure!(limits["currency"] == "KRW", "unexpected currency");
             let upper = decimal(&limits, "upperLimitPrice")?;
-            let cash = decimal(&funds, "cashBuyingPower")?;
-            let commissions = self.get("commissions", &[]).await?;
+            let commissions = self.get(COMMISSIONS, &[]).await?;
             let fee = commissions
                 .as_array()
                 .context("missing commissions")?
@@ -292,23 +347,17 @@ impl Broker for Toss {
                 .into_iter()
                 .max()
                 .context("missing KR commission")?;
-            ensure!(
-                upper > 0 && cash >= 0 && fee >= 0,
-                "invalid cash buying terms"
-            );
+            ensure!(upper > 0 && fee >= 0, "invalid cash buying terms");
             let qty = (&cash / (upper * (BigDecimal::from(1) + fee))).with_scale(0);
             (qty, Some(cash))
         } else {
             (
-                decimal(
-                    &self.get("sellable-quantity", &params).await?,
-                    "sellableQuantity",
-                )?,
+                decimal(&self.get(SELLABLE, &params).await?, "sellableQuantity")?,
                 None,
             )
         };
         stock_terms(
-            &self.account,
+            self.account.key()?,
             i,
             self.market_quote(&i.symbol).await?,
             qty,
@@ -330,7 +379,7 @@ impl Broker for Toss {
                 "invalid Toss client order ID".into(),
             ));
         }
-        let result = match self.post("orders", &body).await? {
+        let result = match self.post(PLACE_ORDER, PLACE_ORDER.id, &body).await? {
             Ok(r) => r,
             Err(reason) => return Ok(SubmitOutcome::Rejected(reason)),
         };
@@ -342,7 +391,9 @@ impl Broker for Toss {
     }
     async fn fetch(&self, id: &str) -> Result<OrderUpdate> {
         order_id(id)?;
-        let o = self.get(&format!("orders/{id}"), &[]).await?;
+        let o = self
+            .get_path(ORDER_DETAIL, &format!("orders/{id}"), &[])
+            .await?;
         ensure!(
             o["orderId"] == id && o["currency"] == "KRW" && o["orderType"] == "MARKET",
             "unexpected Toss order"
@@ -398,7 +449,11 @@ impl Broker for Toss {
     async fn cancel(&self, id: &str) -> Result<()> {
         order_id(id)?;
         let result = self
-            .post(&format!("orders/{id}/cancel"), &serde_json::json!({}))
+            .post(
+                CANCEL_ORDER,
+                &format!("orders/{id}/cancel"),
+                &serde_json::json!({}),
+            )
             .await?;
         string(&result.map_err(anyhow::Error::msg)?, "orderId")?;
         Ok(())
@@ -409,14 +464,50 @@ impl Broker for Toss {
         Ok(Identity::new(
             "toss",
             "production",
-            &self.account,
-            &self.account,
+            self.account.key()?,
+            self.account.key()?,
         ))
+    }
+    async fn startup_assets(&self) -> Result<StartupAssets> {
+        let (stocks, buying_power) = tokio::try_join!(
+            startup_component("국내 주식 평가액", self.valuation()),
+            startup_component("원화 매수 가능 금액", self.krw_cash_buying_power()),
+        )?;
+        Ok(StartupAssets {
+            canonical_account: self.account.key()?.to_owned(),
+            total: None,
+            positions: stocks.map(|value| value.equity),
+            buying_power,
+        })
+    }
+
+    async fn valuation(&self) -> Result<AccountValuation> {
+        let holdings = self
+            .get(HOLDINGS, &[])
+            .await
+            .context("토스 국내 주식평가액 조회")?;
+        Ok(AccountValuation {
+            canonical_account: self.account.key()?.to_owned(),
+            observed_at: Utc::now(),
+            currency: "KRW".into(),
+            equity: domestic_stock_value(&holdings)?,
+            source: "Toss holdings.marketValue.amount.krw".into(),
+        })
+    }
+    async fn krw_cash_buying_power(&self) -> Result<BigDecimal> {
+        let funds = self.get(BUYING_POWER, &[("currency", "KRW")]).await?;
+        ensure!(
+            funds["currency"] == "KRW",
+            "{BUYING_POWER} · 응답 통화가 KRW와 다릅니다"
+        );
+        let cash = decimal(&funds, "cashBuyingPower")?;
+        ensure!(cash >= 0, "{BUYING_POWER} · 음수 금액 응답");
+        Ok(cash)
     }
     async fn snapshot(&self, symbol: &str) -> Result<AccountSnapshot> {
         domestic(symbol)?;
         let params = [("symbol", symbol)];
-        let assets = self.get("holdings", &params).await?;
+        let assets = self.get(HOLDINGS, &params).await.context("잔고 조회")?;
         let mut holding = BigDecimal::from(0);
         let mut acquisition_cost = Some(BigDecimal::from(0));
         for item in rows(&assets, "items")? {
@@ -434,12 +525,16 @@ impl Broker for Toss {
             holding += quantity;
         }
         let available = decimal(
-            &self.get("sellable-quantity", &params).await?,
+            &self
+                .get(SELLABLE, &params)
+                .await
+                .context("매도 가능 수량 조회")?,
             "sellableQuantity",
         )?;
         let orders = self
-            .get("orders", &[("status", "OPEN"), ("symbol", symbol)])
-            .await?;
+            .get(OPEN_ORDERS, &[("status", "OPEN"), ("symbol", symbol)])
+            .await
+            .context("미체결 주문 조회")?;
         ensure!(orders["hasNext"] == false, "incomplete Toss open orders");
         let mut open_orders = Vec::new();
         for o in rows(&orders, "orders")? {
@@ -453,7 +548,7 @@ impl Broker for Toss {
             });
         }
         Ok(AccountSnapshot {
-            canonical_account: self.account.clone(),
+            canonical_account: self.account.key()?.to_owned(),
             symbol: symbol.into(),
             observed_at: Utc::now(),
             holding,
@@ -464,7 +559,7 @@ impl Broker for Toss {
     }
     async fn last_trade(&self, symbol: &str) -> Result<trading_runtime::domain::LastTrade> {
         domestic(symbol)?;
-        let prices = self.get("prices", &[("symbols", symbol)]).await?;
+        let prices = self.get(PRICES, &[("symbols", symbol)]).await?;
         let [row] = prices.as_array().context("missing Toss prices")?.as_slice() else {
             anyhow::bail!("missing or ambiguous Toss last price");
         };
@@ -479,7 +574,7 @@ impl Broker for Toss {
     }
     async fn market_quote(&self, symbol: &str) -> Result<MarketQuote> {
         domestic(symbol)?;
-        let book = self.get("orderbook", &[("symbol", symbol)]).await?;
+        let book = self.get(ORDERBOOK, &[("symbol", symbol)]).await?;
         ensure!(book["currency"] == "KRW", "unexpected quote currency");
         let prices = |field| -> Result<Vec<BigDecimal>> {
             rows(&book, field)?

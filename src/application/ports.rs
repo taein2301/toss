@@ -74,6 +74,18 @@ pub struct AmendmentEvidence {
 /// is definitive. Transport errors leave an intent eligible for lookup.
 #[allow(async_fn_in_trait)]
 pub trait Broker {
+    /// Use only cached metadata here so displaying a log never delays an order.
+    fn symbol_name(&self, _symbol: &str) -> Option<String> {
+        None
+    }
+    fn symbol_label(&self, symbol: &str) -> String {
+        let name = self.symbol_name(symbol);
+        format!("{symbol}({})", name.as_deref().unwrap_or("종목명 미확인"))
+    }
+    async fn refresh_symbol_names(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Resolve an operator's instrument name to the code used in orders and holdings.
     async fn resolve_symbol(&self, input: &str) -> Result<String> {
         Ok(input.to_owned())
@@ -116,6 +128,24 @@ pub trait Broker {
     }
     async fn valuation(&self) -> Result<super::reports::AccountValuation> {
         anyhow::bail!("account valuation unavailable")
+    }
+    async fn krw_cash_buying_power(&self) -> Result<bigdecimal::BigDecimal> {
+        anyhow::bail!("원화 매수 가능 금액 조회를 지원하지 않습니다")
+    }
+    async fn startup_assets(&self) -> Result<super::reports::StartupAssets> {
+        let value =
+            tokio::time::timeout(std::time::Duration::from_secs(5), self.valuation()).await??;
+        ensure!(
+            value.currency == "KRW"
+                && !value.source.trim().is_empty()
+                && crate::domain::recent(value.observed_at, chrono::Utc::now()),
+            "계좌 평가 정보 확인 불가"
+        );
+        Ok(super::reports::StartupAssets {
+            canonical_account: value.canonical_account,
+            total: Some(value.equity),
+            ..Default::default()
+        })
     }
     fn report_calendar(&self) -> Option<&dyn super::reports::ReportCalendar> {
         None

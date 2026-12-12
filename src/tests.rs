@@ -3,6 +3,27 @@ use crate::mock_http::{Reply, server};
 use serde_json::json;
 use trading_runtime::{application::Broker, domain::OrderIntent};
 
+#[test]
+fn domestic_stock_valuation_uses_only_the_gross_krw_market_value() -> Result<()> {
+    let holdings = json!({
+        "totalPurchaseAmount":{"krw":"9000","usd":"100"},
+        "marketValue":{"amount":{"krw":"10123.5","usd":"123"},
+                       "amountAfterCost":{"krw":"9999","usd":"122"}}
+    });
+    assert_eq!(
+        domestic_stock_value(&holdings)?,
+        "10123.5".parse::<BigDecimal>()?
+    );
+    assert_eq!(
+        domestic_stock_value(&json!({"marketValue":{"amount":{"krw":"0","usd":"1350"}}}))?,
+        0
+    );
+    for invalid in [json!({"usd":"1350"}), json!({"krw":"-1"})] {
+        assert!(domestic_stock_value(&json!({"marketValue":{"amount":invalid}})).is_err());
+    }
+    Ok(())
+}
+
 fn adapter(base: String) -> Result<Toss> {
     Ok(Toss {
         base,
@@ -12,11 +33,97 @@ fn adapter(base: String) -> Result<Toss> {
             client_id: "test".into(),
             client_secret: "secret".into(),
         },
-        account: account_key("222"),
+        account: AccountPin::new(Some(account_key("222"))),
         seq: OnceLock::new(),
         token: TokenCache::default(),
         names: DailyStockNames::default(),
     })
+}
+
+#[tokio::test]
+async fn reads_domestic_holdings_and_krw_buying_power_for_the_selected_account() -> Result<()> {
+    let (base, peer) = server(vec![
+        Reply::ok(
+            "POST /oauth2/token",
+            json!({"access_token":"token","expires_in":600}),
+        ),
+        Reply::ok(
+            "GET /api/v1/accounts",
+            json!({"result":[{"accountNo":"222","accountType":"BROKERAGE","accountSeq":2}]}),
+        ),
+        Reply {
+            contains: &["x-tossinvest-account: 2", "authorization: Bearer token"],
+            ..Reply::ok(
+                "GET /api/v1/holdings",
+                json!({"result":{"marketValue":{"amount":{"krw":"32100","usd":"75"}}}}),
+            )
+        },
+        Reply {
+            contains: &["x-tossinvest-account: 2", "authorization: Bearer token"],
+            ..Reply::ok(
+                "GET /api/v1/buying-power?currency=KRW",
+                json!({"result":{"currency":"KRW","cashBuyingPower":"4321"}}),
+            )
+        },
+        Reply::ok(
+            "GET /api/v1/buying-power?currency=KRW",
+            json!({"result":{"currency":"USD","cashBuyingPower":"135"}}),
+        ),
+    ]);
+    let broker = adapter(base)?;
+    let value = broker.valuation().await?;
+    assert_eq!(value.canonical_account, account_key("222"));
+    assert_eq!(value.currency, "KRW");
+    assert_eq!(value.equity, 32100);
+    assert_eq!(broker.krw_cash_buying_power().await?, 4321);
+    assert!(broker.krw_cash_buying_power().await.is_err());
+    peer.join().unwrap();
+    Ok(())
+}
+
+#[tokio::test]
+async fn oauth_and_order_errors_keep_separate_http_and_native_codes() -> Result<()> {
+    let (base, peer) = server(vec![Reply {
+        status: 401,
+        ..Reply::ok(
+            "POST /oauth2/token",
+            json!({"error":"invalid_client","error_description":"private token"}),
+        )
+    }]);
+    let error = adapter(base)?.bearer().await.unwrap_err();
+    assert!(error.is::<FatalBrokerError>());
+    assert_eq!(
+        error.to_string(),
+        r#"토스 POST=/oauth2/token (접근 토큰 발급) · HTTP 401 error="invalid_client""#
+    );
+    peer.join().unwrap();
+    let (base, peer) = server(vec![
+        Reply::ok(
+            "POST /oauth2/token",
+            json!({"access_token":"token","expires_in":600}),
+        ),
+        Reply::ok(
+            "GET /api/v1/accounts",
+            json!({"result":[{"accountNo":"222","accountType":"BROKERAGE","accountSeq":2}]}),
+        ),
+        Reply {
+            status: 422,
+            ..Reply::ok(
+                "POST /api/v1/orders",
+                json!({"error":{"code":"Unlisted-001","message":"private account"}}),
+            )
+        },
+    ]);
+    let error = adapter(base)?
+        .post(PLACE_ORDER, PLACE_ORDER.id, &json!({}))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}")
+            .contains(r#"토스 POST=orders (주문 접수) · HTTP 422 error.code="Unlisted-001""#)
+    );
+    peer.join().unwrap();
+    Ok(())
 }
 
 #[tokio::test]
@@ -44,6 +151,7 @@ async fn korean_stock_names_resolve_across_domestic_markets_only() -> Result<()>
         let broker = adapter(base)?;
         assert_eq!(broker.resolve_symbol("064400").await?, "064400");
         let result = broker.resolve_symbol("엘지씨엔에스").await;
+        assert_eq!(broker.symbol_label("064400"), "064400(LG씨엔에스)");
         if ambiguous {
             assert!(result.unwrap_err().to_string().contains("여러 개"));
         } else {
@@ -205,5 +313,77 @@ async fn market_buy_checks_the_requested_listing_and_current_trading_status() ->
     assert_eq!(terms.symbol, "000660");
     assert_eq!(terms.available_quantity, 3);
     peer.join().unwrap();
+    Ok(())
+}
+
+#[tokio::test]
+async fn automatic_registration_requires_exactly_one_brokerage_account() -> Result<()> {
+    let one = json!({"accountNo":"00123","accountType":"BROKERAGE","accountSeq":7});
+    let other = json!({"accountNo":"00456","accountType":"BROKERAGE","accountSeq":9});
+    for (accounts, unique) in [
+        (vec![one.clone(), other], false),
+        (vec![one], true),
+        (vec![], false),
+    ] {
+        let (base, peer) = server(vec![
+            Reply::ok(
+                "POST /oauth2/token",
+                json!({"access_token":"token","expires_in":600}),
+            ),
+            Reply::ok("GET /api/v1/accounts", json!({"result":accounts})),
+        ]);
+        let mut broker = adapter(base)?;
+        broker.account = AccountPin::default();
+        let result = broker.account_identity().await;
+        if unique {
+            assert_eq!(result?.canonical_account, account_key("00123"));
+            assert_eq!(broker.seq.get(), Some(&7));
+        } else {
+            assert!(result.is_err());
+            assert!(broker.account.selected().is_none());
+        }
+        peer.join().unwrap();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_assets_keep_each_available_field_without_estimating_total() -> Result<()> {
+    for (holdings, funds, positions, buying_power) in [
+        (
+            json!({"krw":"4500"}),
+            json!("700"),
+            Some(4500.into()),
+            Some(700.into()),
+        ),
+        (json!({}), json!("0"), None, Some(0.into())),
+        (json!({"krw":"100"}), Value::Null, Some(100.into()), None),
+    ] {
+        let (base, peer) = server(vec![
+            Reply::ok(
+                "POST /oauth2/token",
+                json!({"access_token":"token","expires_in":600}),
+            ),
+            Reply::ok(
+                "GET /api/v1/accounts",
+                json!({"result":[{"accountNo":"222","accountType":"BROKERAGE","accountSeq":2}]}),
+            ),
+            Reply::ok(
+                "GET /api/v1/holdings",
+                json!({"result":{"marketValue":{"amount":holdings}}}),
+            ),
+            Reply::ok(
+                "GET /api/v1/buying-power?currency=KRW",
+                json!({"result":{"currency":"KRW","cashBuyingPower":funds}}),
+            ),
+        ]);
+        let mut broker = adapter(base)?;
+        broker.http = Http::new(Duration::from_millis(30))?;
+        let assets = broker.startup_assets().await?;
+        assert_eq!(assets.total, None);
+        assert_eq!(assets.positions, positions);
+        assert_eq!(assets.buying_power, buying_power);
+        peer.join().unwrap();
+    }
     Ok(())
 }

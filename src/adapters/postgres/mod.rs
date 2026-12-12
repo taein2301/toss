@@ -1,4 +1,5 @@
 mod journal;
+pub(crate) mod registration;
 pub(crate) use journal::{Claim, Journal};
 
 use crate::config::Storage;
@@ -116,6 +117,20 @@ pub async fn initialize_schema(db: &mut PgConnection, storage: &Storage) -> Resu
     ensure!(
         compatible,
         "expected an empty or previously migrated order schema"
+    );
+    // An upgrade must not initialize an empty journal alongside its pre-rename ledger.
+    let old_journal: bool = sqlx::query_scalar(
+        "SELECT to_regclass('order_intents') IS NULL AND EXISTS (
+           SELECT FROM pg_namespace n JOIN pg_class c ON c.relnamespace = n.oid
+           WHERE n.nspname::text = $1 || '_prod' AND c.relname = 'order_intents'
+             AND c.relkind = 'r')",
+    )
+    .bind(schema)
+    .fetch_one(&mut *tx)
+    .await?;
+    ensure!(
+        !old_journal,
+        "existing order journal in {schema}_prod; migrate it before starting with schema {schema}"
     );
     tx.commit().await?;
     sqlx::migrate!()
