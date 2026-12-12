@@ -1,3 +1,4 @@
+use crate::application::operator::OperatorReply;
 use crate::{
     adapters::telegram::{
         NotificationKind, NotificationMode, QuietHours, Telegram, TelegramUpdate,
@@ -41,12 +42,12 @@ pub(super) async fn startup_message(
             StartupAssets::default()
         }
     };
-    let won = |value: &Option<bigdecimal::BigDecimal>| amount(value.as_ref(), Some("KRW"));
+    let won = |value: Option<&bigdecimal::BigDecimal>| amount(value, Some("KRW"));
     format!(
         "{title}\n계좌 총자산 : {}\n보유 종목 평가액 : {}\n원화 매수 가능 금액 : {}",
-        won(&assets.total),
-        won(&assets.positions),
-        won(&assets.buying_power)
+        won(assets.total.as_ref().map(|value| &value.equity)),
+        won(assets.positions.as_ref()),
+        won(assets.buying_power.as_ref())
     )
 }
 
@@ -187,6 +188,10 @@ impl Notifications {
         mode: NotificationMode,
         quiet: Option<&QuietHours>,
     ) {
+        if kind == NotificationKind::OrderAccepted {
+            log::info!("{log_text}");
+            return;
+        }
         if mode.includes(kind) {
             match kind {
                 NotificationKind::RuntimeError => log::error!("{log_text}"),
@@ -205,9 +210,14 @@ impl Notifications {
             ));
         }
     }
-    pub fn reply(&self, text: String) {
-        log::info!("텔레그램 답장 생성 · {text}");
-        self.enqueue(Message::Reply(text));
+    pub fn reply(&self, reply: OperatorReply) {
+        match reply {
+            OperatorReply::Message(text) => {
+                log::info!("텔레그램 답장 생성 · {text}");
+                self.enqueue(Message::Reply(text));
+            }
+            OperatorReply::OrderAccepted(text) => log::info!("{text}"),
+        }
     }
     pub async fn drain(self) {
         if let Some((tx, mut task)) = self.worker {

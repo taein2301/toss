@@ -1,3 +1,6 @@
+#[path = "websocket.rs"]
+mod websocket;
+
 use anyhow::{Context, Result, ensure};
 use bigdecimal::BigDecimal;
 use chrono::{DateTime, Utc};
@@ -82,6 +85,25 @@ pub async fn connect(cfg: &Config) -> Result<Toss> {
 }
 
 impl Toss {
+    fn total_valuation(&self, stocks: &BigDecimal, cash: &BigDecimal) -> Result<AccountValuation> {
+        Ok(AccountValuation {
+            canonical_account: self.account.key()?.to_owned(),
+            observed_at: Utc::now(),
+            currency: "KRW".into(),
+            equity: stocks + cash,
+            source: "Toss holdings.marketValue.amount.krw + KRW buying-power.cashBuyingPower"
+                .into(),
+        })
+    }
+
+    async fn krw_stock_value(&self) -> Result<BigDecimal> {
+        let holdings = self
+            .get(HOLDINGS, &[])
+            .await
+            .context("토스 국내 주식평가액 조회")?;
+        domestic_stock_value(&holdings)
+    }
+
     async fn stock_names(&self) -> Result<SymbolNames> {
         let mut names = SymbolNames::default();
         for market in ["KOSPI", "KOSDAQ", "KR_ETC"] {
@@ -249,6 +271,10 @@ impl Toss {
     }
 }
 impl Broker for Toss {
+    async fn stream(&self, feed: &trading_runtime::application::realtime::Realtime) -> Result<()> {
+        websocket::run(self, feed).await
+    }
+
     fn symbol_name(&self, symbol: &str) -> Option<String> {
         self.names.display_name(symbol)
     }
@@ -470,29 +496,25 @@ impl Broker for Toss {
     }
     async fn startup_assets(&self) -> Result<StartupAssets> {
         let (stocks, buying_power) = tokio::try_join!(
-            startup_component("국내 주식 평가액", self.valuation()),
+            startup_component("국내 주식 평가액", self.krw_stock_value()),
             startup_component("원화 매수 가능 금액", self.krw_cash_buying_power()),
         )?;
         Ok(StartupAssets {
             canonical_account: self.account.key()?.to_owned(),
-            total: None,
-            positions: stocks.map(|value| value.equity),
+            total: stocks
+                .as_ref()
+                .zip(buying_power.as_ref())
+                .map(|(stocks, cash)| self.total_valuation(stocks, cash))
+                .transpose()?,
+            positions: stocks,
             buying_power,
         })
     }
 
     async fn valuation(&self) -> Result<AccountValuation> {
-        let holdings = self
-            .get(HOLDINGS, &[])
-            .await
-            .context("토스 국내 주식평가액 조회")?;
-        Ok(AccountValuation {
-            canonical_account: self.account.key()?.to_owned(),
-            observed_at: Utc::now(),
-            currency: "KRW".into(),
-            equity: domestic_stock_value(&holdings)?,
-            source: "Toss holdings.marketValue.amount.krw".into(),
-        })
+        let stocks = self.krw_stock_value().await?;
+        let cash = self.krw_cash_buying_power().await?;
+        self.total_valuation(&stocks, &cash)
     }
     async fn krw_cash_buying_power(&self) -> Result<BigDecimal> {
         let funds = self.get(BUYING_POWER, &[("currency", "KRW")]).await?;

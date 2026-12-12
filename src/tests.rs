@@ -24,7 +24,28 @@ fn domestic_stock_valuation_uses_only_the_gross_krw_market_value() -> Result<()>
     Ok(())
 }
 
-fn adapter(base: String) -> Result<Toss> {
+#[test]
+fn cash_only_and_invested_accounts_record_the_same_krw_total_basis() -> Result<()> {
+    let broker = adapter(String::new())?;
+    broker.account.verify("222")?;
+    for (stocks, cash, total) in [
+        (0, 326153, 326153),
+        (32100, 4321, 36421),
+        (123, 0, 123),
+        (0, 0, 0),
+    ] {
+        let value = broker.total_valuation(&stocks.into(), &cash.into())?;
+        assert_eq!(value.equity, total);
+        assert_eq!(value.currency, "KRW");
+        assert_eq!(
+            value.source,
+            "Toss holdings.marketValue.amount.krw + KRW buying-power.cashBuyingPower"
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn adapter(base: String) -> Result<Toss> {
     Ok(Toss {
         base,
         http: Http::new(Duration::ZERO)?,
@@ -74,8 +95,8 @@ async fn reads_domestic_holdings_and_krw_buying_power_for_the_selected_account()
     let value = broker.valuation().await?;
     assert_eq!(value.canonical_account, account_key("222"));
     assert_eq!(value.currency, "KRW");
-    assert_eq!(value.equity, 32100);
-    assert_eq!(broker.krw_cash_buying_power().await?, 4321);
+    assert_eq!(value.equity, 36421);
+    assert!(value.source.contains("cashBuyingPower"));
     assert!(broker.krw_cash_buying_power().await.is_err());
     peer.join().unwrap();
     Ok(())
@@ -348,13 +369,19 @@ async fn automatic_registration_requires_exactly_one_brokerage_account() -> Resu
 }
 
 #[tokio::test]
-async fn startup_assets_keep_each_available_field_without_estimating_total() -> Result<()> {
+async fn startup_assets_sum_krw_components_only_when_both_are_known() -> Result<()> {
     for (holdings, funds, positions, buying_power) in [
         (
             json!({"krw":"4500"}),
             json!("700"),
             Some(4500.into()),
             Some(700.into()),
+        ),
+        (
+            json!({"krw":"0"}),
+            json!("326153"),
+            Some(0.into()),
+            Some(326153.into()),
         ),
         (json!({}), json!("0"), None, Some(0.into())),
         (json!({"krw":"100"}), Value::Null, Some(100.into()), None),
@@ -380,7 +407,13 @@ async fn startup_assets_keep_each_available_field_without_estimating_total() -> 
         let mut broker = adapter(base)?;
         broker.http = Http::new(Duration::from_millis(30))?;
         let assets = broker.startup_assets().await?;
-        assert_eq!(assets.total, None);
+        assert_eq!(
+            assets.total.map(|v| v.equity),
+            positions
+                .as_ref()
+                .zip(buying_power.as_ref())
+                .map(|(stock, cash)| stock + cash)
+        );
         assert_eq!(assets.positions, positions);
         assert_eq!(assets.buying_power, buying_power);
         peer.join().unwrap();
