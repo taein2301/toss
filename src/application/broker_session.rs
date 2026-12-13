@@ -110,6 +110,22 @@ impl<B: Broker> Broker for BrokerSession<'_, B> {
         Ok(terms)
     }
 
+    async fn monitoring_snapshots(
+        &self,
+        tracked: &std::collections::BTreeSet<String>,
+        automatic_exit: bool,
+    ) -> Result<Option<std::collections::BTreeMap<String, AccountSnapshot>>> {
+        let batch = self
+            .call(|| self.adapter.monitoring_snapshots(tracked, automatic_exit))
+            .await?;
+        if let Some(snapshots) = &batch {
+            for snapshot in snapshots.values() {
+                self.check_account(&snapshot.canonical_account)?;
+            }
+        }
+        Ok(batch)
+    }
+
     async fn snapshot(&self, symbol: &str) -> Result<AccountSnapshot> {
         let snapshot = self.call(|| self.adapter.snapshot(symbol)).await?;
         self.check_account(&snapshot.canonical_account)?;

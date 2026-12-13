@@ -14,6 +14,7 @@ use tokio::{
 };
 
 pub(crate) const BUY_REQUEST_REASON: &str = "로컬 API 종목 매수 요청";
+pub(crate) const SELL_REQUEST_REASON: &str = "로컬 API 전량 매도 요청";
 
 const MAX_HEADERS: usize = 8192;
 const MAX_BODY: usize = 1024;
@@ -65,7 +66,7 @@ impl LocalApi {
                         let _ = handle(&mut stream, port, &authorization, |command| async move {
                             let reason = match command {
                                 ControlCommand::Buy { .. } => BUY_REQUEST_REASON,
-                                _ => "로컬 API 전량 매도 요청",
+                                _ => SELL_REQUEST_REASON,
                             };
                             control::request_with_reason(&schema, &command, Some(reason.into())).await
                         }).await;

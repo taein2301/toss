@@ -23,6 +23,7 @@ struct Scheduler<'a, B> {
     canonical: &'a str,
     broker: &'a B,
     pool: sqlx::PgPool,
+    completed: Vec<ReportSlot>,
 }
 
 async fn read_valuation<F>(mut read: impl FnMut() -> F, deadline: Instant) -> ValuationRead
@@ -64,7 +65,21 @@ where
 }
 
 impl<B: Broker> Scheduler<'_, B> {
-    async fn checkpoint(&self, slot: &ReportSlot) -> Result<Option<Notice>> {
+    async fn checkpoint(&mut self, slot: &ReportSlot) -> Result<Option<Notice>> {
+        // The one-second timer can see the same slot for a minute. Cache only
+        // committed or already claimed slots; retry errors and recheck on restart.
+        let now = Utc::now();
+        self.completed
+            .retain(|s| (TimeDelta::zero()..TimeDelta::minutes(1)).contains(&(now - s.cutoff)));
+        if self.completed.contains(slot) {
+            return Ok(None);
+        }
+        let notice = self.persist(slot).await?;
+        self.completed.push(slot.clone());
+        Ok(notice)
+    }
+
+    async fn persist(&self, slot: &ReportSlot) -> Result<Option<Notice>> {
         let mut db = self.pool.acquire().await?;
         if !pending(&mut db, self.scope, slot).await? {
             return Ok(None);
@@ -113,7 +128,8 @@ pub async fn run_scheduler<B: Broker>(
         ("search_path", storage.schema()),
         ("statement_timeout", "5000"),
     ]);
-    let scheduler = Scheduler {
+    let mut scheduler = Scheduler {
+        completed: Vec::new(),
         scope,
         canonical,
         broker,
@@ -125,6 +141,7 @@ pub async fn run_scheduler<B: Broker>(
     let mut timer = interval(Duration::from_secs(1));
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut calendar_failed = false;
+    let mut warned_slots = Vec::new();
     let mut backfilled_through = None;
     let mut backfill_retry = tokio::time::Instant::now();
     loop {
@@ -176,16 +193,24 @@ pub async fn run_scheduler<B: Broker>(
                 continue;
             }
         };
+        // Keep retrying the write, but queue at most one warning per open slot.
+        warned_slots.retain(|slot| slots.contains(slot));
         for slot in slots {
             let notice = match scheduler.checkpoint(&slot).await {
                 Ok(Some(report)) => report,
                 Ok(None) => continue,
+                Err(err) if warned_slots.contains(&slot) => {
+                    log::warn!("보고서 저장 재시도 실패 · {:?} · {err:#}", slot.kind);
+                    continue;
+                }
                 Err(err) => (
                     NotificationKind::RuntimeError,
                     format!("⚠️ 보고서 생성 실패 : {err}"),
                 ),
             };
+            let warning = matches!(notice.0, NotificationKind::RuntimeError);
             match timeout(Duration::from_secs(1), results.send(notice)).await {
+                Ok(Ok(())) if warning => warned_slots.push(slot),
                 Ok(Ok(())) => (),
                 Ok(Err(_)) => return Ok(()),
                 Err(_) => log::warn!(

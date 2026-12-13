@@ -1,5 +1,5 @@
 use super::notifications::{Notifications, order_status};
-use crate::adapters::local_api::BUY_REQUEST_REASON;
+use crate::adapters::local_api::{BUY_REQUEST_REASON, SELL_REQUEST_REASON};
 use crate::{
     adapters::telegram::NotificationKind,
     application::{
@@ -99,9 +99,13 @@ impl Fill {
             valuation.map(|v| &v.equity),
             valuation.map(|v| v.currency.as_str()),
         );
-        let reason = match self.reason.as_deref() {
+        let log_reason = match self.reason.as_deref() {
             Some(BUY_REQUEST_REASON) if buy => "API 매수",
             other => other.unwrap_or("확인불가"),
+        };
+        let chat_reason = match self.reason.as_deref() {
+            Some(BUY_REQUEST_REASON | SELL_REQUEST_REASON) => "API 요청",
+            _ => log_reason,
         };
         let mut details = format!(
             "누적 {side}금액 : {gross_text}{amount_basis}\n체결 수수료 : {}",
@@ -167,10 +171,10 @@ impl Fill {
         details.push_str(&format!("\n현재평가액 : {equity}"));
         FillMessage {
             chat: format!(
-                "{icon} {side} {chat_status}{terminal} · {instrument}\n사유 : {reason}\n{details}"
+                "{icon} {side} {chat_status}{terminal} · {instrument}\n사유 : {chat_reason}\n{details}"
             ),
             log: format!(
-                "{icon} {side} {status} · {symbol}\n주문번호 : {} · 주문 상태 : {}\n사유 : {reason}\n누적 체결 수량 : {}\n평균 체결가 : {}\n{details}\n평가 기준 : {VALUATION_BASIS}",
+                "{icon} {side} {status} · {symbol}\n주문번호 : {} · 주문 상태 : {}\n사유 : {log_reason}\n누적 체결 수량 : {}\n평균 체결가 : {}\n{details}\n평가 기준 : {VALUATION_BASIS}",
                 self.broker_order_id,
                 order_status(&self.status),
                 self.filled.normalized().to_plain_string(),

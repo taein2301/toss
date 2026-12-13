@@ -333,3 +333,65 @@ async fn failed_requests_keep_token_and_telegram_response_body_out_of_errors() -
     api.requests.await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn long_replies_and_notifications_put_details_on_the_next_line() -> Result<()> {
+    let sent = (200, json!({"ok":true, "result":{"message_id":1}}));
+    let api = MockApi::start(vec![me(), sent.clone(), sent]).await?;
+    let bot = api.client(7).await?;
+    bot.reply("❌ 요청 처리 실패 : 여러 종목이 있어 전량 매도를 중단했습니다")
+        .await?;
+    let order = "00000000-0000-4000-8000-000000000001";
+    bot.notify(
+        NotificationKind::RuntimeError,
+        &format!("⏳ 주문 추적 지연 : {order} · 사유 : 응답 지연\n\n재시도 : 09:30"),
+        NotificationMode::Full,
+        None,
+        Utc::now(),
+    )
+    .await?;
+    let requests = api.requests.await??;
+    assert_eq!(
+        requests[1].1["text"],
+        format!(
+            "{}❌ 요청 처리 실패\n여러 종목이 있어 전량 매도를 중단했습니다",
+            bot.prefix
+        )
+    );
+    assert_eq!(
+        requests[2].1["text"],
+        format!(
+            "{}⏳ 주문 추적 지연\n{order}\n사유 : 응답 지연\n\n재시도 : 09:30",
+            bot.prefix
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn telegram_wraps_at_display_width_and_keeps_identifiers_intact() {
+    let exactly = format!("사유 : {}", "가".repeat(17)) + "!";
+    assert_eq!(telegram_text(&exactly), exactly);
+    assert_eq!(
+        telegram_text(&(exactly.clone() + "!")),
+        format!("사유\n{}!!", "가".repeat(17))
+    );
+    assert_eq!(
+        telegram_text("현재가 : 12.50 USD\n\n시각 : 09:30"),
+        "현재가 : 12.50 USD\n\n시각 : 09:30"
+    );
+    let words = "긴 설명을 읽을 때 단어 중간에서 잘리지 않도록 자연스럽게 다음 줄로 나눕니다";
+    let wrapped = telegram_text(words);
+    assert!(wrapped.contains('\n'));
+    assert_eq!(wrapped.replace('\n', " "), words);
+    assert!(
+        wrapped
+            .lines()
+            .all(|s| textwrap::core::display_width(s) <= 42)
+    );
+    let url = "https://example.com/a-very-long-path/with-an-order-identifier";
+    assert_eq!(
+        telegram_text(&format!("상세 : {url}")),
+        format!("상세\n{url}")
+    );
+}

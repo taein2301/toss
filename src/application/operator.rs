@@ -11,9 +11,8 @@ pub const HELP_TEXT: &str = "📖 명령 안내
 X : 보유분 전량 긴급 시장가 매도
 x 종목명 또는 x 코드 : 해당 보유 종목 긴급 시장가 매도
 종목명 또는 코드 : 시장가 매수 또는 종목 교체
-키움·토스 종목 입력 예시 : 엘지씨엔에스
-업비트 원화 마켓 예시 : ETH, ETH/KRW, KRW-ETH, 이더리움, 이더리얼
-업비트 긴급 매도 예시 : x ETH/KRW";
+종목 입력 예시 : 엘지씨엔에스, 064400
+긴급 매도 예시 : x 064400";
 
 pub(super) enum OperatorReply {
     Message(String),

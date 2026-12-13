@@ -125,6 +125,15 @@ pub trait Broker {
     ) -> Result<OrderTerms> {
         anyhow::bail!("adapter does not provide verified order permissions")
     }
+    /// A fresh monitoring-only read covering held and tracked symbols and their open orders.
+    /// None selects the per-symbol implementation for venues without an account-wide read.
+    async fn monitoring_snapshots(
+        &self,
+        _tracked: &std::collections::BTreeSet<String>,
+        _automatic_exit: bool,
+    ) -> Result<Option<std::collections::BTreeMap<String, super::reconcile::AccountSnapshot>>> {
+        Ok(None)
+    }
     async fn snapshot(&self, _symbol: &str) -> Result<super::reconcile::AccountSnapshot> {
         anyhow::bail!("adapter does not provide an account snapshot")
     }

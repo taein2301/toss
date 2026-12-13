@@ -32,7 +32,7 @@ enum CommandOutput {
     Telegram,
 }
 
-pub const STARTUP_VERSION: &str = "V26121210";
+pub const STARTUP_VERSION: &str = "V26121323";
 
 /// Register an authenticated broker in the clone's bootstrap and call this
 /// function to run operator commands and configured spot price exits.

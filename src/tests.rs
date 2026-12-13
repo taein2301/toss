@@ -18,6 +18,24 @@ fn domestic_stock_valuation_uses_only_the_gross_krw_market_value() -> Result<()>
         domestic_stock_value(&json!({"marketValue":{"amount":{"krw":"0","usd":"1350"}}}))?,
         0
     );
+    for items in [json!([]), json!([{"currency":"USD"}])] {
+        assert_eq!(
+            domestic_stock_value(
+                &json!({"marketValue":{"amount":{"krw":null,"usd":"12"}},"items":items})
+            )?,
+            0
+        );
+    }
+    for item in [
+        json!({"currency":"KRW"}),
+        json!({"currency":"EUR"}),
+        json!({}),
+    ] {
+        assert!(
+            domestic_stock_value(&json!({"marketValue":{"amount":{"usd":"12"}},"items":[item]}))
+                .is_err()
+        );
+    }
     for invalid in [json!({"usd":"1350"}), json!({"krw":"-1"})] {
         assert!(domestic_stock_value(&json!({"marketValue":{"amount":invalid}})).is_err());
     }
@@ -57,6 +75,7 @@ pub(super) fn adapter(base: String) -> Result<Toss> {
         account: AccountPin::new(Some(account_key("222"))),
         seq: OnceLock::new(),
         token: TokenCache::default(),
+        shared_tokens: None,
         names: DailyStockNames::default(),
     })
 }
@@ -273,6 +292,7 @@ async fn pinned_account_places_whole_share_market_order_and_observes_fill() -> R
 #[tokio::test]
 async fn market_buy_checks_the_requested_listing_and_current_trading_status() -> Result<()> {
     let now = Utc::now();
+    let close = now + chrono::Duration::seconds(4);
     let listing = "GET /api/v1/stocks?symbols=000660";
     let stock = |suspended| {
         json!({"result":[{"symbol":"000660","currency":"KRW","status":"ACTIVE",
@@ -292,7 +312,7 @@ async fn market_buy_checks_the_requested_listing_and_current_trading_status() ->
         Reply::ok(
             "GET /api/v1/market-calendar/KR",
             json!({"result":{"today":{"integrated":{"regularMarket":{
-            "startTime":now-chrono::Duration::minutes(1),"endTime":now+chrono::Duration::minutes(1)}}}}}),
+            "startTime":now-chrono::Duration::minutes(1),"endTime":close}}}}}),
         ),
         Reply::ok(
             "GET /api/v1/price-limits?symbol=000660",
@@ -333,6 +353,7 @@ async fn market_buy_checks_the_requested_listing_and_current_trading_status() ->
     let terms = broker.terms(&buy, None).await?;
     assert_eq!(terms.symbol, "000660");
     assert_eq!(terms.available_quantity, 3);
+    assert_eq!(terms.valid_until, close);
     peer.join().unwrap();
     Ok(())
 }
@@ -418,5 +439,172 @@ async fn startup_assets_sum_krw_components_only_when_both_are_known() -> Result<
         assert_eq!(assets.buying_power, buying_power);
         peer.join().unwrap();
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn other_market_exposures_do_not_block_or_enter_this_portfolio() -> Result<()> {
+    let (base, peer) = server(vec![
+        Reply::ok(
+            "POST /oauth2/token",
+            json!({"access_token":"token","expires_in":600}),
+        ),
+        Reply::ok(
+            "GET /api/v1/accounts",
+            json!({"result":[{"accountNo":"222","accountType":"BROKERAGE","accountSeq":2}]}),
+        ),
+        Reply::ok(
+            "GET /api/v1/orders?status=OPEN",
+            json!({"result":{"hasNext":false,"orders":[{"currency":"USD"}]}}),
+        ),
+        Reply::ok(
+            "GET /api/v1/conditional-orders?status=OPEN",
+            json!({"result":{"hasNext":true,"nextCursor":"next","conditionalOrders":[{"market":"US"}]}}),
+        ),
+        Reply::ok(
+            "GET /api/v1/conditional-orders?status=OPEN&cursor=next",
+            json!({"result":{"hasNext":false,"conditionalOrders":[]}}),
+        ),
+        Reply::ok(
+            "GET /api/v1/holdings",
+            json!({"result":{"items":[{"symbol":"AAPL","quantity":"25","currency":"USD"},{"symbol":"005930","quantity":"2","currency":"KRW"}]}}),
+        ),
+        Reply::ok(
+            "GET /api/v1/orders?status=OPEN",
+            json!({"result":{"hasNext":false,"orders":[{"currency":"KRW"}]}}),
+        ),
+    ]);
+    let broker = adapter(base)?;
+    assert_eq!(
+        broker.inventory().await?,
+        std::collections::BTreeMap::from([("005930".to_owned(), 2.into())])
+    );
+    assert!(broker.inventory().await.is_err());
+    peer.join().unwrap();
+    Ok(())
+}
+
+#[tokio::test]
+async fn processes_sharing_a_client_issue_one_token_and_pin_accounts_independently() -> Result<()> {
+    let url = std::env::var(trading_runtime::config::INTEGRATION_DATABASE_URL)?;
+    let pool = sqlx::PgPool::connect(&url).await?;
+    let mut tx = pool.begin().await?;
+    sqlx::raw_sql(include_str!("../migrations/0014_shared_toss_token.sql"))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let client_id: String = sqlx::query_scalar("SELECT gen_random_uuid()::text")
+        .fetch_one(&pool)
+        .await?;
+    let accounts = json!({"result":[{"accountNo":"222","accountType":"BROKERAGE","accountSeq":2}]});
+    let (base, peer) = server(vec![
+        Reply::ok(
+            "POST /oauth2/token",
+            json!({"access_token":"shared-test","expires_in":600}),
+        ),
+        Reply::ok("GET /api/v1/accounts", accounts.clone()),
+        Reply::ok("GET /api/v1/accounts", accounts),
+    ]);
+    let mut first = adapter(base.clone())?;
+    let mut second = adapter(base)?;
+    for broker in [&mut first, &mut second] {
+        broker.credentials.client_id = client_id.clone();
+        broker.shared_tokens = Some(pool.clone());
+    }
+    let (a, b) = tokio::try_join!(first.bearer(), second.bearer())?;
+    assert_eq!(a, b);
+    assert_eq!(first.seq.get(), Some(&2));
+    assert_eq!(second.seq.get(), Some(&2));
+    first.invalidate("obsolete").await?;
+    assert_eq!(first.shared_token().await?.bearer, b);
+    second.invalidate(&b).await?;
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM toss_auth.oauth_tokens WHERE client_key=$1")
+            .bind(account_key(&client_id))
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(count, 0);
+    peer.join().unwrap();
+    Ok(())
+}
+
+#[tokio::test]
+async fn monitoring_groups_twenty_holdings_and_open_orders_in_two_asset_requests() -> Result<()> {
+    let symbol = |i: u8| format!("{i:06}");
+    let mut items:Vec<_>=(0..20).map(|i|json!({"symbol":symbol(i),"currency":"KRW","quantity":"2","averagePurchasePrice":"3"})).collect();
+    items.push(json!({"symbol":"AAPL","currency":"USD","quantity":"4"}));
+    let open = json!([{"symbol":symbol(1),"currency":"KRW","orderId":"first","quantity":"5","execution":{"filledQuantity":"2"}},
+            {"symbol":"AAPL","currency":"USD","orderId":"other"}]);
+    let (base, peer) = server(vec![
+        Reply::ok(
+            "POST /oauth2/token",
+            json!({"access_token":"token","expires_in":600}),
+        ),
+        Reply::ok(
+            "GET /api/v1/accounts",
+            json!({"result":[{"accountNo":"222","accountType":"BROKERAGE","accountSeq":2}]}),
+        ),
+        Reply::ok("GET /api/v1/holdings", json!({"result":{"items":items}})),
+        Reply::ok(
+            "GET /api/v1/orders?status=OPEN",
+            json!({"result":{"hasNext":false,"orders":open}}),
+        ),
+    ]);
+    let snapshots = adapter(base)?
+        .monitoring_snapshots(&BTreeSet::from([symbol(24)]), true)
+        .await?
+        .unwrap();
+    assert_eq!(snapshots.len(), 21);
+    assert_eq!(snapshots[&symbol(1)].open_orders.len(), 1);
+    assert_eq!(snapshots[&symbol(1)].acquisition_cost, Some(6.into()));
+    assert!(snapshots[&symbol(2)].open_orders.is_empty());
+    assert_eq!(snapshots[&symbol(24)].holding, 0);
+    peer.join().unwrap();
+    Ok(())
+}
+
+#[tokio::test]
+async fn monitoring_requests_sellable_quantity_only_for_an_enabled_single_position_exit()
+-> Result<()> {
+    let holdings = || {
+        Reply::ok(
+            "GET /api/v1/holdings",
+            json!({"result":{"items":[{"symbol":"005930","currency":"KRW","quantity":"3","averagePurchasePrice":"2"}]}}),
+        )
+    };
+    let orders = || {
+        Reply::ok(
+            "GET /api/v1/orders?status=OPEN",
+            json!({"result":{"hasNext":false,"orders":[]}}),
+        )
+    };
+    let (base, peer) = server(vec![
+        Reply::ok(
+            "POST /oauth2/token",
+            json!({"access_token":"token","expires_in":600}),
+        ),
+        Reply::ok(
+            "GET /api/v1/accounts",
+            json!({"result":[{"accountNo":"222","accountType":"BROKERAGE","accountSeq":2}]}),
+        ),
+        holdings(),
+        orders(),
+        holdings(),
+        Reply::ok(
+            "GET /api/v1/sellable-quantity?symbol=005930",
+            json!({"result":{"sellableQuantity":"2"}}),
+        ),
+        orders(),
+    ]);
+    let broker = adapter(base)?;
+    for (enabled, expected) in [(false, None), (true, Some(2.into()))] {
+        let snapshots = broker
+            .monitoring_snapshots(&BTreeSet::new(), enabled)
+            .await?
+            .unwrap();
+        assert_eq!(snapshots["005930"].holding, 3);
+        assert_eq!(snapshots["005930"].available, expected);
+    }
+    peer.join().unwrap();
     Ok(())
 }

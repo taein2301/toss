@@ -85,19 +85,19 @@ fn buy_and_sell_fill_messages_match_the_telegram_format() {
             "⏳ 매수 부분 체결 · KRW-BARD"
         )
     );
-    let audit_reason = "로컬 API 종목 매수 요청";
-    fill.reason = Some(audit_reason.into());
-    for status in ["partially_filled", "filled"] {
-        fill.status = status.into();
-        let chat = fill.message(Some("롬바드"), true, None).chat;
-        assert_eq!(chat.lines().nth(1), Some("사유 : API 매수"));
+    for (side, audit_reason) in [
+        ("BUY", "로컬 API 종목 매수 요청"),
+        ("SELL", "로컬 API 전량 매도 요청"),
+        ("SELL", "로컬 API 종목 매수 요청"),
+    ] {
+        fill.side = side.into();
+        fill.reason = Some(audit_reason.into());
+        for status in ["partially_filled", "cancelled", "filled"] {
+            fill.status = status.into();
+            let chat = fill.message(None, true, None).chat;
+            assert_eq!(chat.lines().nth(1), Some("사유 : API 요청"));
+        }
     }
-    fill.side = "SELL".into();
-    let switch_sale = fill.message(None, true, None).chat;
-    assert_eq!(
-        switch_sale.lines().nth(1),
-        Some(format!("사유 : {audit_reason}").as_str())
-    );
     fill.status = "filled".into();
     fill.side = "SELL".into();
     fill.reason = Some("손절".into());

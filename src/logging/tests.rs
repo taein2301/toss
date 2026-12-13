@@ -44,6 +44,19 @@ fn multiline_telegram_messages_show_the_time_and_level_on_every_line() {
 }
 
 #[test]
+fn startup_restricts_a_precreated_log_without_truncating_it() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir()?;
+    let path = dir.path().join("test.log");
+    fs::write(&path, "first line")?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+    RotatingFile::open(path.clone(), Rotation::Bytes(1024), None)?;
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::read_to_string(&path)?, "first line");
+    Ok(())
+}
+
+#[test]
 fn rotates_at_the_configured_minute_and_keeps_existing_archives_after_restart() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("test.log");

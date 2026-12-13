@@ -63,6 +63,10 @@ impl OrderPolicy {
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(
+            std::env::var_os("JATT_OBSERVE_ONLY").is_none_or(|v| v == "0"),
+            "JATT_OBSERVE_ONLY is no longer supported; remove it only when ready for live trading"
+        );
         self.limits.validate()
     }
 

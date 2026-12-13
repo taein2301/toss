@@ -32,7 +32,9 @@ fn message(feed: &Realtime, topic: &str, account: &str, data: &Value) -> Result<
             seq == account && data["accountSeq"] == account,
             "토스 WebSocket 주문 계좌 불일치"
         );
-        feed.account_changed();
+        if data["order"]["currency"] != "USD" {
+            feed.account_changed();
+        }
     } else if let Some(symbol) = topic.strip_prefix("trade:kr:") {
         ensure!(data["currency"] == "KRW", "토스 체결 통화 오류");
         feed.trade(
@@ -67,7 +69,7 @@ async fn session(broker: &Toss, feed: &Realtime, url: &str) -> Result<()> {
     let account = broker.seq.get().context("토스 계좌 미확인")?.to_string();
     let mut socket = match Socket::open(url, Some(&token)).await {
         Err(error) if error.is::<trading_runtime::adapters::websocket::Unauthorized>() => {
-            broker.token.invalidate(&token).await;
+            broker.invalidate(&token).await?;
             return Err(error);
         }
         result => result?,
@@ -103,7 +105,7 @@ async fn session(broker: &Toss, feed: &Realtime, url: &str) -> Result<()> {
                         }
                         Some("message") => message(feed, string(&value, "topic")?, &account, &value["data"])?,
                         Some("error") if value["error"]["code"] == "auth-revoked" => {
-                            broker.token.invalidate(&token).await;
+                            broker.invalidate(&token).await?;
                             bail!("토스 WebSocket 접근 토큰 만료");
                         }
                         Some("error") => bail!("토스 WebSocket 서버 오류"),

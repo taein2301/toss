@@ -188,19 +188,17 @@ impl Notifications {
         mode: NotificationMode,
         quiet: Option<&QuietHours>,
     ) {
-        if kind == NotificationKind::OrderAccepted {
-            log::info!("{log_text}");
-            return;
+        use NotificationKind::*;
+        let send = mode.includes(kind);
+        match kind {
+            QuoteDelayed => log::warn!("{log_text}"),
+            QuoteResumed | OrderAccepted => log::info!("{log_text}"),
+            _ if !send => return,
+            RuntimeError => log::error!("{log_text}"),
+            OrderRejected | OrderUnknown | ReconcileBlocked => log::warn!("{log_text}"),
+            _ => log::info!("{log_text}"),
         }
-        if mode.includes(kind) {
-            match kind {
-                NotificationKind::RuntimeError => log::error!("{log_text}"),
-                NotificationKind::OrderRejected
-                | NotificationKind::OrderUnknown
-                | NotificationKind::ReconcileBlocked
-                | NotificationKind::QuoteDelayed => log::warn!("{log_text}"),
-                _ => log::info!("{log_text}"),
-            }
+        if send {
             self.enqueue(Message::Notice(
                 kind,
                 text.into(),

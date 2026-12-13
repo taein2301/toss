@@ -113,6 +113,65 @@ async fn only_two_independent_empty_observations_with_an_unchanged_basis_can_cor
     test.done().await
 }
 
+#[tokio::test]
+async fn repeated_external_balances_update_the_journal_once_after_reconfirmation() -> Result<()> {
+    let mut test = Database::new().await?;
+    let db = &mut test.db;
+    let at = Utc::now();
+    let observe = |quantity, second| snapshot("A", quantity, at + TimeDelta::seconds(second));
+    assert!(!reconcile(db, &observe(2, 0)).await?.blocked);
+    assert!(reconcile(db, &observe(5, 1)).await?.blocked);
+    assert!(reconcile(db, &observe(5, 1)).await?.blocked);
+    assert!(reconcile(db, &observe(4, 2)).await?.blocked);
+    reconcile::unavailable(db, ACCOUNT, "A", at + TimeDelta::seconds(3)).await?;
+    assert!(reconcile(db, &observe(4, 4)).await?.blocked);
+    let increase = reconcile(db, &observe(4, 5)).await?;
+    assert!(
+        increase.corrected
+            && !increase.blocked
+            && increase.external_prior_holding == Some(2.into())
+    );
+    assert!(
+        reconcile(db, &observe(4, 6))
+            .await?
+            .external_prior_holding
+            .is_none()
+    );
+
+    assert!(reconcile(db, &observe(1, 7)).await?.blocked);
+    insert_order(db, "A", "BUY", 1).await?;
+    sqlx::query(
+        "UPDATE orders SET status='cancelled' WHERE account_key=$1 AND broker_order_id='A'",
+    )
+    .bind(ACCOUNT)
+    .execute(&mut *db)
+    .await?;
+    assert!(reconcile(db, &observe(1, 8)).await?.blocked);
+    for qty in [3, 4] {
+        sqlx::query("UPDATE account_positions SET holding=$2 WHERE account_key=$1 AND symbol='A'")
+            .bind(ACCOUNT)
+            .bind(BigDecimal::from(qty))
+            .execute(&mut *db)
+            .await?;
+    }
+    assert!(reconcile(db, &observe(1, 9)).await?.blocked);
+    let decrease = reconcile(db, &observe(1, 10)).await?;
+    assert!(
+        decrease.corrected
+            && !decrease.blocked
+            && decrease.external_prior_holding == Some(4.into())
+    );
+    let holding: BigDecimal = sqlx::query_scalar(
+        "SELECT holding FROM account_positions WHERE account_key=$1 AND symbol='A' AND block_reason IS NULL",
+    ).bind(ACCOUNT).fetch_one(&mut *db).await?;
+    assert_eq!(holding, 1);
+    let history: Vec<(BigDecimal, BigDecimal)> = sqlx::query_as(
+        "SELECT prior_holding,broker_holding FROM reconciliations WHERE account_key=$1 AND symbol='A' AND action='external_position' ORDER BY id",
+    ).bind(ACCOUNT).fetch_all(&mut *db).await?;
+    assert_eq!(history, vec![(2.into(), 4.into()), (4.into(), 1.into())]);
+    test.done().await
+}
+
 async fn insert_order(
     db: &mut PgConnection,
     symbol: &str,

@@ -26,6 +26,7 @@ pub enum NotificationKind {
     OrderRejected,
     OrderUnknown,
     ReconcileBlocked,
+    ExternalPosition,
     QuoteDelayed,
     RuntimeError,
     Startup,
@@ -46,6 +47,7 @@ impl NotificationKind {
             Self::OrderRejected => "주문 거절",
             Self::OrderUnknown => "주문 접수 미확정",
             Self::ReconcileBlocked => "계좌 대조 차단",
+            Self::ExternalPosition => "외부 매매 반영",
             Self::QuoteDelayed => "시세 지연",
             Self::RuntimeError => "서비스 오류",
             Self::Startup => "서비스 기동",
@@ -64,16 +66,12 @@ impl NotificationKind {
 impl NotificationMode {
     pub fn includes(self, kind: NotificationKind) -> bool {
         use NotificationKind::*;
-        (self == Self::Full && kind != OrderAccepted)
-            || matches!(
-                kind,
-                DailyReport
-                    | OrderRejected
-                    | OrderUnknown
-                    | ReconcileBlocked
-                    | QuoteDelayed
-                    | RuntimeError
-            )
+        match kind {
+            OrderAccepted | QuoteDelayed | QuoteResumed => false,
+            DailyReport | OrderRejected | OrderUnknown | ReconcileBlocked | ExternalPosition
+            | RuntimeError => true,
+            _ => self == Self::Full,
+        }
     }
 }
 
@@ -265,6 +263,35 @@ async fn call<T: DeserializeOwned>(
         .ok_or_else(|| ApiError::Failed(anyhow!("{method} · 응답에 result 필드 누락")))
 }
 
+fn telegram_text(text: &str) -> String {
+    use textwrap::{Options, WordSplitter, core::display_width, wrap};
+
+    // Leave room for spaces in a line of about twenty Hangul syllables.
+    const WIDTH: usize = 42;
+    let options = Options::new(WIDTH)
+        .break_words(false)
+        .word_splitter(WordSplitter::NoHyphenation);
+    let mut lines = Vec::new();
+    for line in text.split('\n') {
+        if display_width(line) <= WIDTH {
+            lines.push(std::borrow::Cow::Borrowed(line));
+            continue;
+        }
+        for field in line.split(" · ") {
+            if display_width(field) > WIDTH
+                && let Some((label, value)) =
+                    field.split_once(": ").or_else(|| field.split_once(" — "))
+            {
+                lines.extend(wrap(label.trim_end(), &options));
+                lines.extend(wrap(value, &options));
+            } else {
+                lines.extend(wrap(field, &options));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
 impl Telegram {
     pub async fn connect(token: &str, chat_id: i64, app_name: &str) -> Result<Self> {
         Self::connect_at("https://api.telegram.org", token, chat_id, app_name).await
@@ -368,7 +395,7 @@ impl Telegram {
         let mut part = self.prefix.clone();
         let prefix_len = self.prefix.encode_utf16().count();
         let mut length = prefix_len;
-        for character in text.chars() {
+        for character in telegram_text(text).chars() {
             if length + character.len_utf16() > 4096 {
                 self.send_part(&part).await?;
                 part.truncate(self.prefix.len());

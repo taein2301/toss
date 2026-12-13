@@ -5,7 +5,7 @@ use std::{
     io::{self, Write},
     os::{
         fd::AsFd,
-        unix::fs::{MetadataExt, OpenOptionsExt},
+        unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
 };
@@ -97,9 +97,16 @@ impl RotatingFile {
         let directory = path.parent().context("missing log directory")?;
         fs::create_dir_all(directory)
             .with_context(|| format!("cannot create {}", directory.display()))?;
-        let active = open_append(&path)
-            .with_context(|| format!("cannot open log file {}", path.display()))?
-            .metadata()?;
+        let handle = open_append(&path)
+            .with_context(|| format!("cannot open log file {}", path.display()))?;
+        let active = handle.metadata()?;
+        // launchd can create the file before the process sets its private umask.
+        if !active.is_file() || active.nlink() != 1 {
+            bail!("expected a private regular log file at {}", path.display());
+        }
+        if active.mode() & 0o077 != 0 {
+            handle.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
         // launchd can already redirect stderr to this file. Keep only the rotating writer in that case.
         let redirected = io::stderr()
             .as_fd()

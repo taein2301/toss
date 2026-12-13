@@ -14,8 +14,8 @@ trading:
   buy_enabled: true
   sell_enabled: true
 strategy:
-  stop_loss_pct: 1
-  take_profit_pct: 1
+  stop_loss_pct: 3
+  take_profit_pct: 10
 broker:
   adapter: toss
   credentials_env: TOSS_CREDENTIALS

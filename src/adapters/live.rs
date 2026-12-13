@@ -317,6 +317,7 @@ impl DailyStockNames {
             .date_naive();
         if *day != Some(today) {
             let fresh = load().await?;
+            ensure!(!fresh.by_code.is_empty(), "종목명 목록이 비어 있습니다");
             *self.names.write().unwrap_or_else(|e| e.into_inner()) = fresh;
             *day = Some(today);
         }
@@ -506,6 +507,13 @@ mod tests {
             names: std::sync::RwLock::new(old),
             fetched_on: Mutex::new(Some(chrono::NaiveDate::MIN)),
         };
+        assert!(
+            cache
+                .refresh(async || Ok(SymbolNames::default()))
+                .await
+                .is_err()
+        );
+        assert_eq!(cache.display_name("000001").as_deref(), Some("종목명"));
         assert!(
             cache
                 .resolve("종목명", async || bail!("목록 조회 실패"))

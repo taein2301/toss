@@ -12,9 +12,9 @@ pub struct LastTrade {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PriceExit {
-    // Retained for older configuration files. The broker supplies the capability.
+    // Never silently enable purchases on upgrades from an explicit opt-out.
     #[serde(rename = "telegram_market_buy")]
-    _telegram_market_buy: bool,
+    telegram_buy_allowed: Option<bool>,
     #[serde(deserialize_with = "percent")]
     pub stop_loss_pct: Option<BigDecimal>,
     #[serde(deserialize_with = "percent")]
@@ -36,6 +36,10 @@ fn percent<'de, D: Deserializer<'de>>(d: D) -> Result<Option<BigDecimal>, D::Err
 
 impl PriceExit {
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.telegram_buy_allowed != Some(false),
+            "strategy.telegram_market_buy=false is no longer supported; disable trading.buy_enabled before removing this setting"
+        );
         ensure!(
             self.stop_loss_pct
                 .as_ref()
@@ -121,6 +125,7 @@ mod tests {
         assert_eq!(rule.reason(&1.into(), &100.into(), &trade, now), None);
         assert!(!PriceExit::default().enabled());
         for yaml in [
+            "telegram_market_buy: false",
             "stop_loss_pct: 0",
             "stop_loss_pct: 101",
             "take_profit_pct: -0.2",

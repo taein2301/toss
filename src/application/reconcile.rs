@@ -26,11 +26,25 @@ pub struct AccountSnapshot {
     pub open_orders: Vec<OpenOrder>,
 }
 
+impl AccountSnapshot {
+    fn confirms_external_holding(
+        &self,
+        previous: Option<&BigDecimal>,
+        previous_at: Option<DateTime<Utc>>,
+    ) -> bool {
+        self.open_orders.is_empty()
+            && previous == Some(&self.holding)
+            && previous_at
+                .is_some_and(|at| at.timestamp_micros() < self.observed_at.timestamp_micros())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reconciliation {
     pub blocked: bool,
     pub reason: Option<String>,
     pub corrected: bool,
+    pub external_prior_holding: Option<BigDecimal>,
 }
 
 impl Reconciliation {
@@ -39,6 +53,7 @@ impl Reconciliation {
             blocked: true,
             reason: Some(reason.into()),
             corrected: false,
+            external_prior_holding: None,
         }
     }
 }
@@ -102,7 +117,7 @@ async fn block(
     sqlx::query(
         "INSERT INTO account_positions(account_key,symbol,block_reason) VALUES($1,$2,$3)
          ON CONFLICT(account_key,symbol) DO UPDATE SET block_reason=$3,
-         zero_candidate_at=NULL, zero_candidate_revision=NULL",
+         zero_candidate_at=NULL, zero_candidate_revision=NULL, external_candidate_holding=NULL",
     )
     .bind(scope)
     .bind(symbol)
@@ -155,8 +170,8 @@ pub async fn apply(
     apply_verified(db, scope, canonical_account, symbol, snapshot, now, None).await
 }
 
-/// A whole-account inventory and an independent symbol snapshot must agree
-/// before adopting a position changed through another trading channel.
+/// Adopt an external change after independent inventory confirmation or two
+/// consecutive, matching observations without intervening orders or fills.
 pub(super) async fn apply_verified(
     db: &mut PgConnection,
     scope: &str,
@@ -270,6 +285,7 @@ pub(super) async fn apply_verified(
     let prior: Option<BigDecimal> = state.try_get("holding")?;
     let revision: i64 = state.try_get("revision")?;
     let mut candidate_at: Option<DateTime<Utc>> = None;
+    let mut external_candidate = None;
     let (action, reason) = if unresolved {
         ("blocked", Some("order acceptance is unresolved"))
     } else if !open_match {
@@ -298,12 +314,18 @@ pub(super) async fn apply_verified(
             )
         }
     } else {
-        ("blocked", Some("broker and journal holdings differ"))
+        let previous: Option<BigDecimal> = state.try_get("external_candidate_holding")?;
+        if snapshot.confirms_external_holding(previous.as_ref(), last) {
+            ("external_position", None)
+        } else {
+            if broker_orders.is_empty() {
+                external_candidate = Some(&snapshot.holding);
+            }
+            ("blocked", Some("broker and journal holdings differ"))
+        }
     };
-    let changed = matches!(
-        action,
-        "initialized" | "zero_corrected" | "external_position"
-    );
+    let corrected = matches!(action, "zero_corrected" | "external_position");
+    let changed = action == "initialized" || corrected;
     sqlx::query(
         "UPDATE account_positions SET holding=CASE WHEN $3 THEN $4 ELSE holding END,
          position_opened_at=CASE WHEN $3 OR ($8::text IS NULL AND $4=0) THEN NULL ELSE position_opened_at END,
@@ -311,7 +333,7 @@ pub(super) async fn apply_verified(
              WHEN $4 > 0 THEN coalesce(holding_period,nextval('price_exit_period_seq'))
              ELSE NULL END,
          last_snapshot_at=$5, zero_candidate_at=$6,
-         zero_candidate_revision=$7, block_reason=$8 WHERE account_key=$1 AND symbol=$2",
+         zero_candidate_revision=$7, block_reason=$8, external_candidate_holding=$9 WHERE account_key=$1 AND symbol=$2",
     )
     .bind(scope)
     .bind(symbol)
@@ -321,6 +343,7 @@ pub(super) async fn apply_verified(
     .bind(candidate_at)
     .bind(candidate_at.map(|_| revision))
     .bind(reason)
+    .bind(external_candidate)
     .execute(&mut *tx)
     .await?;
     sqlx::query(
@@ -331,7 +354,7 @@ pub(super) async fn apply_verified(
     .bind(symbol)
     .bind(now)
     .bind(sample)
-    .bind(prior)
+    .bind(&prior)
     .bind(&snapshot.holding)
     .bind(serde_json::to_string(&local)?)
     .bind(reason)
@@ -342,6 +365,40 @@ pub(super) async fn apply_verified(
     Ok(Reconciliation {
         blocked: reason.is_some(),
         reason: reason.map(str::to_owned),
-        corrected: action == "zero_corrected",
+        corrected,
+        external_prior_holding: if corrected { prior } else { None },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_holding_requires_a_new_matching_observation_without_open_orders() {
+        let at = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let mut snapshot = AccountSnapshot {
+            canonical_account: "account".into(),
+            symbol: "BTC".into(),
+            observed_at: at,
+            holding: 3.into(),
+            acquisition_cost: None,
+            available: None,
+            open_orders: vec![],
+        };
+        let first = BigDecimal::from(3);
+        let previous = Some(&first);
+        assert!(!snapshot.confirms_external_holding(previous, Some(at)));
+        snapshot.observed_at += TimeDelta::nanoseconds(1);
+        assert!(!snapshot.confirms_external_holding(previous, Some(at)));
+        snapshot.observed_at += TimeDelta::seconds(1);
+        assert!(snapshot.confirms_external_holding(previous, Some(at)));
+        assert!(!snapshot.confirms_external_holding(None, Some(at)));
+        assert!(!snapshot.confirms_external_holding(Some(&BigDecimal::from(2)), Some(at)));
+        snapshot.open_orders.push(OpenOrder {
+            broker_order_id: "open".into(),
+            remaining: 1.into(),
+        });
+        assert!(!snapshot.confirms_external_holding(previous, Some(at)));
+    }
 }

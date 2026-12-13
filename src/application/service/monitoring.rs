@@ -19,6 +19,7 @@ use tokio::time::timeout;
 
 #[derive(Default)]
 struct Feed {
+    last_rest_attempt: Option<Instant>,
     expecting_since: Option<Instant>,
     delayed: bool,
     last_quote: Option<DateTime<Utc>>,
@@ -50,7 +51,7 @@ fn reconciliation_reason(value: &str) -> &str {
         "zero position requires independent confirmation" => {
             "보유 수량이 0인지 별도 조회로 확인해야 합니다"
         }
-        "broker and journal holdings differ" => "거래소 보유 수량과 주문 원장 수량이 다릅니다",
+        "broker and journal holdings differ" => "외부 매수 또는 매도로 보유 수량이 변경되었습니다",
         other => other,
     }
 }
@@ -69,8 +70,32 @@ impl Monitor {
                 .into_iter()
                 .collect();
         self.exit_position = None;
+        let automatic_exit = config.strategy.enabled() && rt.policy.sell_enabled;
+        let batch = timeout(
+            Duration::from_secs(5),
+            rt.broker.monitoring_snapshots(&symbols, automatic_exit),
+        )
+        .await
+        .context("account monitoring timed out")
+        .and_then(|result| result);
+        let mut batch = match batch {
+            Ok(batch) => batch,
+            Err(error) => {
+                rt.broker.check()?;
+                log::warn!("계좌 일괄 대조 조회 실패 · {error:#}");
+                // Known symbols must be marked unavailable on an incomplete read.
+                Some(BTreeMap::new())
+            }
+        };
+        let need_holdings = if let Some(snapshots) = &batch {
+            symbols.extend(snapshots.keys().cloned());
+            // A single-position exit still needs an independent holdings confirmation.
+            automatic_exit && snapshots.values().filter(|s| s.holding > 0).take(2).count() == 1
+        } else {
+            rt.broker.portfolio_buy_kind().is_some()
+        };
         let mut inventory = None;
-        if rt.broker.portfolio_buy_kind().is_some() {
+        if need_holdings {
             let held = timeout(Duration::from_secs(5), rt.broker.held_positions())
                 .await
                 .context("account holdings timed out")
@@ -90,13 +115,19 @@ impl Monitor {
         let mut blocked = Vec::new();
         let holding = inventory
             .as_ref()
-            .filter(|held| held.len() == 1 && config.strategy.enabled() && rt.policy.sell_enabled)
+            .filter(|held| held.len() == 1 && automatic_exit)
             .and_then(|held| held.first_key_value());
         for symbol in &symbols {
             let quantity = holding
                 .filter(|(held_symbol, _)| *held_symbol == symbol)
                 .map(|(_, qty)| qty);
-            let (snapshot, result) = rt.reconcile_inventory(symbol, quantity).await?;
+            let (snapshot, result) = match &mut batch {
+                Some(snapshots) => {
+                    rt.apply_account_snapshot(symbol, quantity, snapshots.remove(symbol))
+                        .await?
+                }
+                None => rt.reconcile_inventory(symbol, quantity).await?,
+            };
             if !result.blocked
                 && let Some(snapshot) = &snapshot
                 && quantity == Some(&snapshot.holding)
@@ -119,6 +150,24 @@ impl Monitor {
                 self.feeds.entry(symbol.clone()).or_default();
             } else if !result.blocked {
                 self.feeds.remove(symbol);
+            }
+            if let (Some(prior), Some(snapshot)) = (&result.external_prior_holding, &snapshot) {
+                let side = if snapshot.holding > *prior {
+                    "매수"
+                } else {
+                    "매도"
+                };
+                let text = format!(
+                    "🔄 외부 {side} 반영 · {} · 보유 수량 {} → {}",
+                    rt.broker.symbol_label(symbol),
+                    prior.normalized().to_plain_string(),
+                    snapshot.holding.normalized().to_plain_string(),
+                );
+                if let Some(n) = notices {
+                    n.notify(config, N::ExternalPosition, &text);
+                } else {
+                    log::info!("{text}");
+                }
             }
             if result.blocked {
                 let reason = result.reason.unwrap_or_else(|| "확인불가".into());
@@ -153,7 +202,16 @@ impl Monitor {
         for (symbol, state) in &mut self.feeds {
             let quote = match self.realtime.last_quote(symbol) {
                 Some(quote) => Ok(Ok(MarketQuote::Open(Some(quote)))),
-                None => timeout(Duration::from_secs(5), rt.broker.market_quote(symbol)).await,
+                None if state
+                    .last_rest_attempt
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(5)) =>
+                {
+                    continue;
+                }
+                None => {
+                    state.last_rest_attempt = Some(Instant::now());
+                    timeout(Duration::from_secs(5), rt.broker.market_quote(symbol)).await
+                }
             };
             let now = Utc::now();
             let delayed = match quote {

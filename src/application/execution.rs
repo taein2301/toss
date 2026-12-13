@@ -75,8 +75,7 @@ impl<'a, B: Broker> Runtime<'a, B> {
             );
         }
         let scope = identity.account_scope(expected_account.unwrap_or(&identity.account_key))?;
-        let key = format!("runtime:live:{scope}");
-        let lock = AccountLock::acquire(storage, &key).await?;
+        let lock = AccountLock::acquire(storage, &scope).await?;
         let mut journal = Journal::open(storage, scope).await?;
         if expected_venue.is_some_and(|(_, environment)| environment == "production") {
             crate::adapters::postgres::registration::register_account(
@@ -171,10 +170,20 @@ impl<'a, B: Broker> Runtime<'a, B> {
                 started.elapsed().as_millis()
             );
         }
-        self.broker.check()?;
+        self.apply_account_snapshot(symbol, inventory, snapshot.ok())
+            .await
+    }
+
+    pub(super) async fn apply_account_snapshot(
+        &mut self,
+        symbol: &str,
+        inventory: Option<&BigDecimal>,
+        snapshot: Option<AccountSnapshot>,
+    ) -> Result<(Option<AccountSnapshot>, Reconciliation)> {
+        self.check_lock().await?;
         let db = &mut self.journal.db;
         let scope = &self.journal.account;
-        let Ok(snapshot) = snapshot else {
+        let Some(snapshot) = snapshot else {
             return Ok((
                 None,
                 reconcile::unavailable(db, scope, symbol, Utc::now()).await?,

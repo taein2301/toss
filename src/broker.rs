@@ -6,7 +6,11 @@ use bigdecimal::BigDecimal;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::Value;
-use std::{sync::OnceLock, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::OnceLock,
+    time::Duration,
+};
 use trading_runtime::{
     adapters::live::*,
     application::{
@@ -49,7 +53,17 @@ const CANCEL_ORDER: ApiOperation =
     ApiOperation::new("토스 POST", "orders/{id}/cancel", "주문 취소");
 
 fn domestic_stock_value(holdings: &Value) -> Result<BigDecimal> {
-    let equity = decimal(&holdings["marketValue"]["amount"], "krw")?;
+    let amount = &holdings["marketValue"]["amount"];
+    if amount.is_object() && amount["krw"].is_null() {
+        ensure!(
+            rows(holdings, "items")?
+                .iter()
+                .all(|item| item["currency"] == "USD"),
+            "국내 보유 종목의 원화 평가액을 확인할 수 없습니다"
+        );
+        return Ok(0.into());
+    }
+    let equity = decimal(amount, "krw")?;
     ensure!(equity >= 0, "invalid Toss domestic stock valuation");
     Ok(equity)
 }
@@ -68,6 +82,7 @@ pub struct Toss {
     account: AccountPin,
     seq: OnceLock<i64>,
     token: TokenCache,
+    shared_tokens: Option<sqlx::PgPool>,
     names: DailyStockNames,
 }
 pub async fn connect(cfg: &Config) -> Result<Toss> {
@@ -80,11 +95,114 @@ pub async fn connect(cfg: &Config) -> Result<Toss> {
         account: AccountPin::load(cfg).await?,
         seq: OnceLock::new(),
         token: TokenCache::default(),
+        shared_tokens: Some(
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(2)
+                .connect_lazy_with(cfg.storage.connection_options()?),
+        ),
         names: DailyStockNames::default(),
     })
 }
 
 impl Toss {
+    async fn read_snapshots(
+        &self,
+        tracked: &BTreeSet<String>,
+        filter: Option<&str>,
+        automatic_exit: bool,
+    ) -> Result<BTreeMap<String, AccountSnapshot>> {
+        let observed_at = Utc::now();
+        let params: Vec<_> = filter
+            .map(|symbol| ("symbol", symbol))
+            .into_iter()
+            .collect();
+        let assets = self.get(HOLDINGS, &params).await.context("잔고 조회")?;
+        let key = self.account.key()?;
+        let empty = |symbol: &str| AccountSnapshot {
+            canonical_account: key.to_owned(),
+            symbol: symbol.into(),
+            observed_at,
+            holding: 0.into(),
+            acquisition_cost: Some(0.into()),
+            available: None,
+            open_orders: Vec::new(),
+        };
+        let mut snapshots = BTreeMap::new();
+        for symbol in tracked {
+            domestic(symbol)?;
+            snapshots.insert(symbol.clone(), empty(symbol));
+        }
+        for row in rows(&assets, "items")? {
+            if filter.is_none() && string(row, "currency")? == "USD" {
+                continue;
+            }
+            let symbol = string(row, "symbol")?;
+            ensure!(
+                row["currency"] == "KRW" && filter.is_none_or(|s| s == symbol),
+                "unexpected Toss holding"
+            );
+            let qty = decimal(row, "quantity")?;
+            ensure!(qty >= 0, "invalid holding");
+            if qty == 0 && !tracked.contains(symbol) {
+                continue;
+            }
+            domestic(symbol)?;
+            let entry = snapshots
+                .entry(symbol.to_owned())
+                .or_insert_with(|| empty(symbol));
+            add_lot_cost(
+                &mut entry.acquisition_cost,
+                &qty,
+                row,
+                "averagePurchasePrice",
+            );
+            entry.holding += qty;
+        }
+        if snapshots.is_empty() {
+            return Ok(snapshots);
+        }
+        // Only a single held position is eligible for an automatic exit.
+        let mut held = snapshots.values().filter(|s| s.holding > 0);
+        let sole = held
+            .next()
+            .filter(|_| held.next().is_none())
+            .map(|s| s.symbol.clone());
+        if let Some(symbol) = filter.or(sole.as_deref().filter(|_| automatic_exit)) {
+            let value = self
+                .get(SELLABLE, &[("symbol", symbol)])
+                .await
+                .context("매도 가능 수량 조회")?;
+            snapshots
+                .get_mut(symbol)
+                .expect("requested snapshot")
+                .available = Some(decimal(&value, "sellableQuantity")?);
+        }
+        let mut query = vec![("status", "OPEN")];
+        query.extend(params);
+        let page = self
+            .get(OPEN_ORDERS, &query)
+            .await
+            .context("미체결 주문 조회")?;
+        ensure!(page["hasNext"] == false, "incomplete Toss open orders");
+        for o in rows(&page, "orders")? {
+            if filter.is_none() && string(o, "currency")? == "USD" {
+                continue;
+            }
+            let symbol = string(o, "symbol")?;
+            ensure!(
+                o["currency"] == "KRW" && filter.is_none_or(|s| s == symbol),
+                "unexpected Toss open order"
+            );
+            if let Some(snapshot) = snapshots.get_mut(symbol) {
+                snapshot.open_orders.push(OpenOrder {
+                    broker_order_id: string(o, "orderId")?.into(),
+                    remaining: decimal(o, "quantity")?
+                        - decimal(&o["execution"], "filledQuantity")?,
+                });
+            }
+        }
+        Ok(snapshots)
+    }
     fn total_valuation(&self, stocks: &BigDecimal, cash: &BigDecimal) -> Result<AccountValuation> {
         Ok(AccountValuation {
             canonical_account: self.account.key()?.to_owned(),
@@ -118,62 +236,130 @@ impl Toss {
         Ok(names)
     }
 
-    async fn bearer(&self) -> Result<String> {
-        self.token
-            .get(async || {
-                let form = [
-                    ("grant_type", "client_credentials"),
-                    ("client_id", &self.credentials.client_id),
-                    ("client_secret", &self.credentials.client_secret),
-                ];
-                let token = success(
+    async fn issue_token(&self) -> Result<Token> {
+        let form = [
+            ("grant_type", "client_credentials"),
+            ("client_id", &self.credentials.client_id),
+            ("client_secret", &self.credentials.client_secret),
+        ];
+        let token = success(
+            self.http
+                .send(
+                    TOKEN,
                     self.http
-                        .send(
-                            TOKEN,
-                            self.http
-                                .client
-                                .post(format!("{}/oauth2/token", self.base))
-                                .form(&form),
-                        )
-                        .await?,
+                        .client
+                        .post(format!("{}/oauth2/token", self.base))
+                        .form(&form),
                 )
+                .await?,
+        )
+        .await?;
+        let bearer = string(&token, "access_token")?.to_owned();
+        let seconds = token["expires_in"]
+            .as_i64()
+            .context("missing token lifetime")?;
+        ensure!((1..=604800).contains(&seconds), "invalid token lifetime");
+        Ok(Token {
+            bearer,
+            expires: Utc::now() + chrono::Duration::seconds(seconds),
+        })
+    }
+
+    async fn shared_token(&self) -> Result<Token> {
+        let Some(pool) = &self.shared_tokens else {
+            return self.issue_token().await;
+        };
+        let key = account_key(&self.credentials.client_id);
+        let mut tx = pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("toss:oauth:{key}"))
+            .execute(&mut *tx)
+            .await?;
+        let cached: Option<(String, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT bearer, expires_at FROM toss_auth.oauth_tokens WHERE client_key=$1
+             AND expires_at > clock_timestamp() + interval '30 seconds'",
+        )
+        .bind(&key)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let token = if let Some((bearer, expires)) = cached {
+            Token { bearer, expires }
+        } else {
+            let token = self.issue_token().await?;
+            sqlx::query("INSERT INTO toss_auth.oauth_tokens VALUES ($1,$2,$3)
+                ON CONFLICT (client_key) DO UPDATE SET bearer=excluded.bearer,expires_at=excluded.expires_at")
+                .bind(&key).bind(&token.bearer).bind(token.expires).execute(&mut *tx).await?;
+            token
+        };
+        tx.commit().await?;
+        Ok(token)
+    }
+
+    async fn forget_shared(&self, bearer: &str) -> Result<()> {
+        if let Some(pool) = &self.shared_tokens {
+            sqlx::query("DELETE FROM toss_auth.oauth_tokens WHERE client_key=$1 AND bearer=$2")
+                .bind(account_key(&self.credentials.client_id))
+                .bind(bearer)
+                .execute(pool)
                 .await?;
-                let bearer = string(&token, "access_token")?.to_owned();
-                let seconds = token["expires_in"]
-                    .as_i64()
-                    .context("missing token lifetime")?;
-                ensure!((1..=604800).contains(&seconds), "invalid token lifetime");
-                let accounts = success(
-                    self.http
-                        .send(
-                            ACCOUNTS,
-                            self.http
-                                .client
-                                .get(format!("{}/api/v1/accounts", self.base))
-                                .bearer_auth(&bearer),
-                        )
-                        .await?,
-                )
-                .await?;
-                let mut matches = rows(&accounts, "result")?.iter()
-                    .filter(|account| account["accountType"] == "BROKERAGE")
-                    .filter(|account| self.account.selected().is_none_or(|key|
-                        account["accountNo"].as_str().is_some_and(|n| account_key(n) == key)));
-                let account = matches.next().ok_or(FatalBrokerError::AccountMismatch)?;
-                ensure!(matches.next().is_none(), "multiple Toss brokerage accounts: set broker.account_key to the SHA-256 of the chosen accountNo");
-                let number = string(account, "accountNo")?;
-                let seq = account["accountSeq"].as_i64().context("missing Toss account sequence")?;
-                self.account.verify(number)?;
-                ensure!(
-                    *self.seq.get_or_init(|| seq) == seq,
-                    FatalBrokerError::AccountMismatch
-                );
-                Ok(Token {
-                    bearer,
-                    expires: Utc::now() + chrono::Duration::seconds(seconds),
-                })
-            })
+        }
+        Ok(())
+    }
+
+    async fn invalidate(&self, bearer: &str) -> Result<()> {
+        self.forget_shared(bearer).await?;
+        self.token.invalidate(bearer).await;
+        Ok(())
+    }
+
+    async fn accounts(&self, token: &Token) -> Result<ApiResponse> {
+        self.http
+            .send(
+                ACCOUNTS,
+                self.http
+                    .client
+                    .get(format!("{}/api/v1/accounts", self.base))
+                    .bearer_auth(&token.bearer),
+            )
             .await
+    }
+
+    async fn verified_token(&self) -> Result<Token> {
+        let mut token = self.shared_token().await?;
+        let mut response = self.accounts(&token).await?;
+        if response.raw.status() == reqwest::StatusCode::UNAUTHORIZED {
+            self.forget_shared(&token.bearer).await?;
+            token = self.shared_token().await?;
+            response = self.accounts(&token).await?;
+        }
+        let accounts = success(response).await?;
+        let mut matches = rows(&accounts, "result")?.iter().filter(|account| {
+            account["accountType"] == "BROKERAGE"
+                && self.account.selected().is_none_or(|key| {
+                    account["accountNo"]
+                        .as_str()
+                        .is_some_and(|number| account_key(number) == key)
+                })
+        });
+        let account = matches.next().ok_or(FatalBrokerError::AccountMismatch)?;
+        ensure!(
+            matches.next().is_none(),
+            "multiple Toss brokerage accounts: set broker.account_key to the SHA-256 of the chosen accountNo"
+        );
+        let number = string(account, "accountNo")?;
+        let seq = account["accountSeq"]
+            .as_i64()
+            .context("missing Toss account sequence")?;
+        self.account.verify(number)?;
+        ensure!(
+            *self.seq.get_or_init(|| seq) == seq,
+            FatalBrokerError::AccountMismatch
+        );
+        Ok(token)
+    }
+
+    async fn bearer(&self) -> Result<String> {
+        self.token.get(async || self.verified_token().await).await
     }
 
     async fn get(&self, operation: ApiOperation, query: &[(&str, &str)]) -> Result<Value> {
@@ -186,27 +372,36 @@ impl Toss {
         path: &str,
         query: &[(&str, &str)],
     ) -> Result<Value> {
-        let bearer = self.bearer().await?;
         let http = if path == STOCK_LIST.id {
             &self.stock_list_http
         } else {
             &self.http
         };
-        let req = http
-            .client
-            .get(format!("{}/api/v1/{path}", self.base))
-            .bearer_auth(bearer)
-            .header(
-                "X-Tossinvest-Account",
-                *self.seq.get().context("account not authenticated")?,
-            )
-            .query(query);
-        let mut v = success(http.send(operation, req).await?).await?;
-        ensure!(
-            !v["result"].is_null(),
-            "{operation} · 응답에서 result 필드를 찾을 수 없음"
-        );
-        Ok(v["result"].take())
+        let mut retried = false;
+        loop {
+            let bearer = self.bearer().await?;
+            let req = http
+                .client
+                .get(format!("{}/api/v1/{path}", self.base))
+                .bearer_auth(&bearer)
+                .header(
+                    "X-Tossinvest-Account",
+                    *self.seq.get().context("account not authenticated")?,
+                )
+                .query(query);
+            let response = http.send(operation, req).await?;
+            if response.raw.status() == reqwest::StatusCode::UNAUTHORIZED && !retried {
+                self.invalidate(&bearer).await?;
+                retried = true;
+                continue;
+            }
+            let mut v = success(response).await?;
+            ensure!(
+                !v["result"].is_null(),
+                "{operation} · 응답에서 result 필드를 찾을 수 없음"
+            );
+            return Ok(v["result"].take());
+        }
     }
 }
 fn order_id(id: &str) -> Result<()> {
@@ -232,13 +427,21 @@ impl Toss {
             .http
             .client
             .post(format!("{}/api/v1/{path}", self.base))
-            .bearer_auth(bearer)
+            .bearer_auth(&bearer)
             .header(
                 "X-Tossinvest-Account",
                 *self.seq.get().context("account not authenticated")?,
             )
             .json(body);
         let response = self.http.send(operation, req).await?;
+        if response.raw.status() == reqwest::StatusCode::UNAUTHORIZED {
+            let (body, error) = read_broker_error(response).await;
+            if body["error"]["code"] == "token-revoked" {
+                self.invalidate(&bearer).await?;
+                return Ok(Err("token-revoked".into()));
+            }
+            return Err(error);
+        }
         if matches!(response.raw.status().as_u16(), 400 | 409 | 422) {
             let (body, error) = read_broker_error(response).await;
             let Some(code) = body["error"]["code"].as_str() else {
@@ -295,15 +498,40 @@ impl Broker for Toss {
     }
     async fn inventory(&self) -> Result<std::collections::BTreeMap<String, BigDecimal>> {
         let orders = self.get(OPEN_ORDERS, &[("status", "OPEN")]).await?;
-        ensure!(
-            orders["hasNext"] == false && rows(&orders, "orders")?.is_empty(),
-            "토스 계좌에 미체결 주문이 있습니다"
-        );
-        let conditional = self.get(CONDITIONAL_ORDERS, &[("status", "OPEN")]).await?;
-        ensure!(
-            conditional["hasNext"] == false && rows(&conditional, "conditionalOrders")?.is_empty(),
-            "토스 계좌에 조건주문이 있습니다"
-        );
+        ensure!(orders["hasNext"] == false, "incomplete Toss open orders");
+        for row in rows(&orders, "orders")? {
+            ensure!(
+                string(row, "currency")? == "USD",
+                "해당 시장의 미체결 주문 또는 확인할 수 없는 통화가 있습니다"
+            );
+        }
+        let mut cursor = None::<String>;
+        let mut previous = std::collections::HashSet::new();
+        loop {
+            let mut params = vec![("status", "OPEN")];
+            if let Some(value) = cursor.as_deref() {
+                params.push(("cursor", value));
+            }
+            let page = self.get(CONDITIONAL_ORDERS, &params).await?;
+            for row in rows(&page, "conditionalOrders")? {
+                ensure!(
+                    string(row, "market")? == "US",
+                    "해당 시장의 조건주문 또는 확인할 수 없는 시장이 있습니다"
+                );
+            }
+            if !page["hasNext"]
+                .as_bool()
+                .context("missing conditional order pagination")?
+            {
+                break;
+            }
+            let next = string(&page, "nextCursor")?.to_owned();
+            ensure!(
+                previous.insert(next.clone()),
+                "repeated conditional order cursor"
+            );
+            cursor = Some(next);
+        }
         self.held_positions().await
     }
 
@@ -311,6 +539,10 @@ impl Broker for Toss {
         let assets = self.get(HOLDINGS, &[]).await?;
         let mut held = std::collections::BTreeMap::new();
         for row in rows(&assets, "items")? {
+            if string(row, "currency")? == "USD" {
+                continue;
+            }
+            ensure!(row["currency"] == "KRW", "unknown holding currency");
             let qty = decimal(row, "quantity")?;
             ensure!(qty >= 0, "invalid holding");
             if qty == 0 {
@@ -319,7 +551,7 @@ impl Broker for Toss {
             let symbol = string(row, "symbol")?;
             domestic(symbol)?;
             ensure!(
-                row["currency"] == "KRW" && held.insert(symbol.into(), qty).is_none(),
+                held.insert(symbol.into(), qty).is_none(),
                 "unsupported or duplicate holding"
             );
         }
@@ -351,9 +583,10 @@ impl Broker for Toss {
         let day = self.get(CALENDAR, &[]).await?;
         let session = &day["today"]["integrated"]["regularMarket"];
         let now = Utc::now();
+        let close = DateTime::parse_from_rfc3339(string(session, "endTime")?)?.to_utc();
         ensure!(
             DateTime::parse_from_rfc3339(string(session, "startTime")?)?.to_utc() <= now
-                && now < DateTime::parse_from_rfc3339(string(session, "endTime")?)?.to_utc(),
+                && now < close,
             "국내 정규장 시간이 아닙니다"
         );
         let params = [("symbol", i.symbol.as_str())];
@@ -382,13 +615,15 @@ impl Broker for Toss {
                 None,
             )
         };
-        stock_terms(
+        let mut terms = stock_terms(
             self.account.key()?,
             i,
             self.market_quote(&i.symbol).await?,
             qty,
             cash,
-        )
+        )?;
+        terms.valid_until = terms.valid_until.min(close);
+        Ok(terms)
     }
     async fn submit(&self, i: &OrderIntent) -> Result<SubmitOutcome> {
         if let Err(e) = stock_market(i) {
@@ -526,58 +761,21 @@ impl Broker for Toss {
         ensure!(cash >= 0, "{BUYING_POWER} · 음수 금액 응답");
         Ok(cash)
     }
+    async fn monitoring_snapshots(
+        &self,
+        tracked: &BTreeSet<String>,
+        automatic_exit: bool,
+    ) -> Result<Option<BTreeMap<String, AccountSnapshot>>> {
+        Ok(Some(
+            self.read_snapshots(tracked, None, automatic_exit).await?,
+        ))
+    }
     async fn snapshot(&self, symbol: &str) -> Result<AccountSnapshot> {
         domestic(symbol)?;
-        let params = [("symbol", symbol)];
-        let assets = self.get(HOLDINGS, &params).await.context("잔고 조회")?;
-        let mut holding = BigDecimal::from(0);
-        let mut acquisition_cost = Some(BigDecimal::from(0));
-        for item in rows(&assets, "items")? {
-            ensure!(
-                item["symbol"] == symbol && item["currency"] == "KRW",
-                "unexpected Toss holding"
-            );
-            let quantity = decimal(item, "quantity")?;
-            add_lot_cost(
-                &mut acquisition_cost,
-                &quantity,
-                item,
-                "averagePurchasePrice",
-            );
-            holding += quantity;
-        }
-        let available = decimal(
-            &self
-                .get(SELLABLE, &params)
-                .await
-                .context("매도 가능 수량 조회")?,
-            "sellableQuantity",
-        )?;
-        let orders = self
-            .get(OPEN_ORDERS, &[("status", "OPEN"), ("symbol", symbol)])
-            .await
-            .context("미체결 주문 조회")?;
-        ensure!(orders["hasNext"] == false, "incomplete Toss open orders");
-        let mut open_orders = Vec::new();
-        for o in rows(&orders, "orders")? {
-            ensure!(
-                o["symbol"] == symbol && o["currency"] == "KRW",
-                "unexpected Toss open order"
-            );
-            open_orders.push(OpenOrder {
-                broker_order_id: string(o, "orderId")?.into(),
-                remaining: decimal(o, "quantity")? - decimal(&o["execution"], "filledQuantity")?,
-            });
-        }
-        Ok(AccountSnapshot {
-            canonical_account: self.account.key()?.to_owned(),
-            symbol: symbol.into(),
-            observed_at: Utc::now(),
-            holding,
-            acquisition_cost,
-            available: Some(available),
-            open_orders,
-        })
+        self.read_snapshots(&BTreeSet::from([symbol.to_owned()]), Some(symbol), false)
+            .await?
+            .remove(symbol)
+            .context("요청한 종목 잔고 누락")
     }
     async fn last_trade(&self, symbol: &str) -> Result<trading_runtime::domain::LastTrade> {
         domestic(symbol)?;

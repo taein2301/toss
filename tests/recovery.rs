@@ -335,9 +335,25 @@ impl Broker for Probe {
 
 #[tokio::test]
 async fn account_lock_spans_schemas_and_releases_at_shutdown() -> Result<()> {
-    let db = Database::new().await?;
+    let mut db = Database::new().await?;
     let other = Database::new().await?;
     let broker = Probe::new(db.storage.schema());
+    for prefix in ["jatt-runtime:live:", "runtime:live:"] {
+        let key = format!("{prefix}probe:test:{}", broker.account);
+        sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
+            .bind(&key)
+            .execute(&mut db.inspect)
+            .await?;
+        assert!(
+            start(&other.storage, &broker.account, &broker)
+                .await
+                .is_err()
+        );
+        sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
+            .bind(key)
+            .execute(&mut db.inspect)
+            .await?;
+    }
     let first = start(&db.storage, &broker.account, &broker).await?;
     assert!(
         start(&other.storage, &broker.account, &broker)

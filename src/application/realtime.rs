@@ -63,10 +63,10 @@ impl Realtime {
         }
         let mut observations = self.observations.lock().unwrap();
         if let Some(value) = observations.get_mut(symbol)
-            && value
-                .trade
-                .as_ref()
-                .is_none_or(|old| old.traded_at <= trade.traded_at)
+            && value.trade.as_ref().is_none_or(|old| {
+                old.traded_at < trade.traded_at
+                    || (old.traded_at == trade.traded_at && old.price != trade.price)
+            })
         {
             value.trade = Some(trade);
             self.trades.notify_one();
@@ -74,7 +74,7 @@ impl Realtime {
     }
 
     pub fn quote(&self, quote: Quote) {
-        if !recent(quote.observed_at, Utc::now()) {
+        if !quote.valid(&quote.symbol, Utc::now()) {
             return;
         }
         let mut observations = self.observations.lock().unwrap();
@@ -126,6 +126,26 @@ impl Realtime {
 mod tests {
     use super::*;
     use chrono::TimeDelta;
+
+    #[test]
+    fn invalid_new_book_does_not_replace_the_last_usable_quote() {
+        let feed = Realtime::default();
+        feed.set_symbols(vec!["A".into()]);
+        let now = Utc::now();
+        let quote = Quote {
+            symbol: "A".into(),
+            bid: 99.into(),
+            ask: 100.into(),
+            observed_at: now - TimeDelta::seconds(1),
+        };
+        feed.quote(quote.clone());
+        feed.quote(Quote {
+            bid: 101.into(),
+            observed_at: now,
+            ..quote
+        });
+        assert_eq!(feed.last_quote("A").unwrap().bid, 99);
+    }
 
     #[test]
     fn cache_ignores_old_ticks_and_unsubscribed_symbols() {
